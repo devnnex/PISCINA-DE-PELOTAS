@@ -823,7 +823,9 @@ function showSystemModal({ title = 'Aviso', message = '', type = 'info', confirm
     }
     return new Promise(resolve => {
         const previousFocus = document.activeElement;
+        let focusTimer;
         const close = (value) => {
+            clearTimeout(focusTimer);
             systemModal.style.display = 'none';
             systemModal.classList.remove('is-danger', 'is-warning', 'is-success');
             systemModalActions.innerHTML = '';
@@ -879,7 +881,7 @@ function showSystemModal({ title = 'Aviso', message = '', type = 'info', confirm
         systemModalActions.appendChild(confirmBtn);
         systemModal.style.display = 'flex';
         systemModal.addEventListener('keydown', onKeydown);
-        setTimeout(() => (systemModal.querySelector('input') || systemModalActions.querySelector('button')).focus(), 40);
+        focusTimer = setTimeout(() => (systemModal.querySelector('input') || systemModalActions.querySelector('button'))?.focus(), 40);
     });
 }
 
