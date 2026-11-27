@@ -2702,6 +2702,13 @@ body.theme-dark .history-scope-label select, body.theme-dark .destructive-confir
     .history-price { flex-wrap: wrap; justify-content: flex-end; }
     .history-bulk-toolbar .check-label { flex-basis: 100%; }
 }
+@media (max-width: 767px) {
+    #admin-view .app-header { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; }
+    #admin-view .app-header h1 { min-width: 0; overflow-wrap: anywhere; }
+    #admin-view .app-header .header-actions { min-width: 0; gap: 6px; }
+    #admin-view .app-header .session-chip { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #admin-view .app-header .icon-btn { width: 40px; min-width: 40px; height: 40px; }
+}
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }

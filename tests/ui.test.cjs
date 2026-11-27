@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const { chromium } = require('playwright');
 const { createHarness } = require('./backend-harness.cjs');
 let browser, server, origin;
@@ -27,9 +28,18 @@ after(async () => { await browser?.close(); await new Promise(resolve => server?
 
 async function device(h, { operator = false, mobile = false, notifications = false } = {}) {
   const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, serviceWorkers: 'block', reducedMotion: 'reduce' });
-  if (notifications) await context.addInitScript(() => {
+  if (notifications) {
+    const client = crypto.createECDH('prime256v1'); client.generateKeys();
+    const subscription = { endpoint: 'https://fcm.googleapis.com/fcm/send/browser-test', keys: { p256dh: client.getPublicKey().toString('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
+    await context.addInitScript(({ pushEnabled, subscription }) => {
     window.testNotifications = [];
-    const registration = { active: true, showNotification: async (title, options) => { window.testNotifications.push({ title, ...options }); }, pushManager: { getSubscription: async () => null } };
+    let currentSubscription = null;
+    const registration = { active: true, showNotification: async (title, options) => { window.testNotifications.push({ title, ...options }); }, pushManager: {
+      getSubscription: async () => currentSubscription,
+      subscribe: async options => { currentSubscription = { ...subscription, options, toJSON: () => subscription, unsubscribe: async () => { currentSubscription = null; return true; } }; return currentSubscription; }
+    } };
+    if (pushEnabled) Object.defineProperty(window, 'PushManager', { value: class {} });
+    else delete window.PushManager;
     Object.defineProperty(navigator, 'serviceWorker', { value: { register: async () => registration, ready: Promise.resolve(registration), getRegistration: async () => registration, addEventListener() {} } });
     class TestNotification {
       static permission = 'default';
@@ -37,7 +47,8 @@ async function device(h, { operator = false, mobile = false, notifications = fal
       constructor() { throw new Error('Mobile notifications must use the service worker'); }
     }
     Object.defineProperty(window, 'Notification', { value: TestNotification });
-  });
+    }, { pushEnabled: notifications === 'push', subscription });
+  }
   await context.route('https://script.google.com/**', async route => {
     const payload = JSON.parse(route.request().postData() || '{}');
     const result = h.call(payload.action, payload, payload.token);
@@ -185,6 +196,20 @@ test('10,000 records render a bounded history without exceeding browser storage'
   assert.equal(await page.locator('#history-list .history-item').count(), 40);
   assert.ok(duration < 1500, `Rendering 40 of 10,000 rows took ${duration} ms`);
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem(APP_CACHE_KEY)).records.length), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('activating alerts subscribes the device to the integrated server and shows complete readiness', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h, { notifications: 'push' });
+  await page.locator('[data-target="home-view"]').click();
+  await page.locator('#notification-toggle-btn').click();
+  await page.waitForFunction(() => backgroundNotificationsReady && pushReady);
+  assert.match(await page.locator('#notification-toggle-btn').textContent(), /Alertas completas/);
+  assert.equal(h.context.getActivePushSubscriptions_().length, 1); assert.equal(h.triggers.length, 1);
+  await page.locator('#notification-toggle-btn').click();
+  await page.waitForFunction(() => !appState.notificationsEnabled && !pushReady);
+  assert.equal(h.context.getActivePushSubscriptions_().length, 0);
   assert.deepEqual(errors, []);
   await context.close();
 });

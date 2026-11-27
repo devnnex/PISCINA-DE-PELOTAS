@@ -1,16 +1,26 @@
 {
   "name": "piscina-de-pelotas",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
   "scripts": {
-    "test": "node --test tests/backend.test.cjs tests/push-relay.test.cjs",
+    "test": "node --test tests/backend.test.cjs tests/push-relay.test.cjs tests/native-push.test.cjs",
     "test:ui": "node --test tests/ui.test.cjs",
     "push:relay": "node --env-file-if-exists=.env tools/push-relay.mjs",
-    "push:keys": "web-push generate-vapid-keys --json"
+    "push:keys": "web-push generate-vapid-keys --json",
+    "build:push": "node tools/build-apps-script-push.mjs",
+    "check:push": "node tools/build-apps-script-push.mjs --check"
   },
-  "engines": { "node": ">=22" },
-  "dependencies": { "web-push": "4.0.0" },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "web-push": "4.0.0"
+  },
   "devDependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "esbuild": "0.28.2",
     "playwright": "1.65.1"
   }
 }

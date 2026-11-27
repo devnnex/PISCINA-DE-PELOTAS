@@ -1,7 +1,6 @@
 const API_URL = 'https://script.google.com/macros/s/AKfycbw7_opzWDYDFePHCTpjC9UMohlqR5UGPKqBf1UdaWyOsUprHUOfMJTfyByKW-L05ckcXQ/exec';
 const APP_CACHE_KEY = 'piscinaAppCacheV2';
 const NOTIFICATION_PREF_KEY = 'piscinaNotificationsEnabled';
-const PUSH_PUBLIC_KEY = '';
 const API_TIMEOUT_MS = 18000;
 const DEFAULT_APP_NAME = 'PISCINA DE PELOTAS';
 const DEFAULT_SECTION_ID = 'game_pool';
@@ -14,7 +13,7 @@ const DEFAULT_SECTIONS = [
     { id: DEFAULT_SECTION_ID, name: 'Piscina de pelotas', active: true, passwordHash: '', hasPassword: false }
 ];
 const cachedApp = JSON.parse(localStorage.getItem(APP_CACHE_KEY) || '{}');
-let runtimePushPublicKey = PUSH_PUBLIC_KEY;
+let runtimePushPublicKey = '';
 let stateRevision = '';
 let pendingMutations = 0;
 let mutationEpoch = 0;
@@ -23,6 +22,7 @@ let liveSyncRunning = false;
 let liveSyncFailures = 0;
 let liveChannel;
 let pushReady = false;
+let backgroundNotificationsReady = false;
 let legacySync = false;
 const READ_ACTIONS = new Set(['health', 'bootstrap', 'sync', 'getPushConfig', 'verifySectionPassword', 'listUsers']);
 const USE_LOCAL_RECORD_CACHE = !API_URL.trim();
@@ -145,7 +145,13 @@ async function subscribeToPushNotifications() {
     if (!publicKey || !('serviceWorker' in navigator) || !('PushManager' in window)) return null;
     const registration = await navigator.serviceWorker.ready;
     const existing = await registration.pushManager.getSubscription();
-    if (existing) return existing;
+    if (existing) {
+        const previousKey = existing.options?.applicationServerKey;
+        const expectedKey = urlBase64ToUint8Array(publicKey);
+        if (!previousKey || [...new Uint8Array(previousKey)].every((value, index) => value === expectedKey[index]) && previousKey.byteLength === expectedKey.byteLength) return existing;
+        await existing.unsubscribe();
+        if (appState.token) await apiRequest('removePushSubscription', { endpoint: existing.endpoint });
+    }
     return registration.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(publicKey)
@@ -645,7 +651,10 @@ function updateNotificationButton() {
     notificationToggleBtn.classList.toggle('is-blocked', permission === 'denied');
     notificationToggleBtn.innerHTML = permission === 'denied'
         ? '<i class="ph ph-bell-slash"></i><span>Bloqueadas</span>'
-        : `<i class="ph ${isReady ? 'ph-bell-ringing' : 'ph-bell'}"></i><span>${isReady ? 'Alertas listas' : 'Alertas'}</span>`;
+        : `<i class="ph ${isReady ? 'ph-bell-ringing' : 'ph-bell'}"></i><span>${isReady ? backgroundNotificationsReady ? 'Alertas completas' : 'Alertas con app abierta' : 'Alertas'}</span>`;
+    notificationToggleBtn.title = isReady
+        ? backgroundNotificationsReady ? 'Recibirás avisos aunque cierres la app. Pulsa para desactivar.' : 'Los avisos están activos con la app abierta. Pulsa para desactivar.'
+        : 'Activar notificaciones en este dispositivo';
 }
 
 async function requestWakeLock() {
@@ -717,7 +726,7 @@ async function sendBrowserNotification(title, body, tag = '') {
 function notifyExpiredRecords(ids, forceLocal = false) {
     const records = ids.map(id => appState.records.find(record => record.id === id)).filter(Boolean);
     if (!records.length) return;
-    if (pushReady && navigator.onLine && !forceLocal) return; // The relay delivers to every subscribed device.
+    if (pushReady && navigator.onLine && !forceLocal) return; // The server delivers to every subscribed device.
     if (records.length > 3) {
         sendBrowserNotification(`${records.length} tiempos terminados`, `${records.slice(0, 3).map(r => r.kidName).join(', ')} y ${records.length - 3} más.`, `expired-batch-${records[0].id}-${records[0].endTime}`);
     } else records.forEach(record => sendBrowserNotification('Tiempo terminado', `${record.kidName} · ${record.sectionName || getSectionName(record.sectionId)} · Ya terminó su tiempo.`, `expired-${record.id}-${record.endTime}`));
@@ -730,7 +739,9 @@ async function restorePushSubscription() {
         runtimePushPublicKey = config.publicKey || '';
         if (!config.relayReady || !runtimePushPublicKey) {
             pushReady = false;
-            showToast('Alertas activas mientras la app esté abierta. Falta configurar el envío en segundo plano.');
+            backgroundNotificationsReady = false;
+            updateNotificationButton();
+            showToast('Alertas con app abierta activas. Actualiza code.gs para habilitar los avisos con la app cerrada.');
             return;
         }
         const registration = await registerServiceWorker();
@@ -739,9 +750,14 @@ async function restorePushSubscription() {
         if (subscription) {
             await apiRequest('savePushSubscription', { subscription: subscription.toJSON() });
             pushReady = true;
+            backgroundNotificationsReady = config.backgroundReady === true || config.backgroundReady === undefined && config.relayReady === true;
+            updateNotificationButton();
+            if (config.setupError) showToast(isAdmin() ? config.setupError : 'Walter debe autorizar los avisos de Google para recibirlos con la app cerrada.');
         }
     } catch (error) {
         pushReady = false;
+        backgroundNotificationsReady = false;
+        updateNotificationButton();
         showToast('Alertas locales activas; se reintentará la conexión de notificaciones.');
     }
 }
@@ -751,7 +767,7 @@ async function disablePushForDevice(token = appState.token) {
     const registration = await navigator.serviceWorker.getRegistration();
     const subscription = await registration?.pushManager?.getSubscription();
     try { if (subscription && token) await apiRequest('removePushSubscription', { endpoint: subscription.endpoint, token }); }
-    finally { if (subscription) await subscription.unsubscribe(); pushReady = false; }
+    finally { if (subscription) await subscription.unsubscribe(); pushReady = false; backgroundNotificationsReady = false; updateNotificationButton(); }
 }
 
 function unlockAlarmNow() {
@@ -3111,6 +3127,7 @@ function clearAuthenticatedState() {
     appState.historySelection.clear();
     stateRevision = '';
     pushReady = false;
+    backgroundNotificationsReady = false;
     clearTimeout(liveSyncTimer);
     clearTimeout(appState.syncRetryTimer);
     ['piscinaToken', 'piscinaRecords', APP_CACHE_KEY, 'piscinaFinishQueue'].forEach(key => localStorage.removeItem(key));

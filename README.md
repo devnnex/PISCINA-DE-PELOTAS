@@ -19,30 +19,32 @@ El push a `main` publica la web en Pages, pero **no actualiza Google Apps Script
 1. Abre el [proyecto existente](https://script.google.com/u/0/home/projects/1OouFPp9XMIDWuJMGMsFaeOIv0bZaNWMykn9VJp4dzFsteosJnEWXOEE0/edit) con su cuenta propietaria.
 2. Guarda una copia del código actual y reemplaza el contenido del archivo de código existente por [`code.gs`](code.gs). Conserva el manifiesto y la vinculación con la hoja actual.
 3. Selecciona **Implementar → Gestionar implementaciones → Editar → Nueva versión → Implementar** en la implementación web actual. Conserva su URL `/exec`, que ya está configurada en `app.js`.
-4. Abre `URL_ACTUAL/exec?action=health`: debe responder `"apiVersion":5`. La primera solicitud añade la hoja `Sessions` y la columna interna `pushAlertedEndTime`, conservando las filas existentes. No borres ni renombres las hojas.
+4. Abre `URL_ACTUAL/exec?action=health`: debe responder `"apiVersion":5` y `"notificationVersion":2`. La primera solicitud añade la hoja `Sessions` y la columna interna `pushAlertedEndTime`, conservando las filas existentes. No borres ni renombres las hojas.
 5. Vuelve a cargar la web e ingresa con Walter. Confirma que aparece **Sincronizado · en línea**. Si el servidor anterior sigue publicado, la web usa sincronización de compatibilidad cada 10 segundos e indica que falta actualizarlo; el borrado por lotes requiere el nuevo backend.
 
 No se borran datos de producción automáticamente al instalar esta versión. Walter decide qué juegos y registros eliminar desde la interfaz.
 
 ## Notificaciones
 
-Cada dispositivo debe activar **Alertas** y aceptar el permiso del navegador. Con la app abierta, recibe avisos al quedar menos de dos minutos y al vencer tiempos de cualquier juego. Se usa el service worker para compatibilidad móvil y hay un respaldo local si el relay falla.
+Las notificaciones de vencimiento con la app cerrada están integradas en `code.gs`. No requieren contratar un servidor ni configurar un relay ni copiar claves manualmente.
 
-Para recibir avisos de vencimiento con la app cerrada se necesita publicar el relay incluido y activar el disparador del servidor:
+Después de publicar este archivo y entrar al sistema, el backend genera sus claves privadas en las propiedades de Google Apps Script y crea automáticamente un único disparador cada minuto. El disparador envía Web Push cifrado directamente a los dispositivos suscritos. El archivo incluye la criptografía necesaria; hay que copiarlo **completo**, incluido su bloque final generado. No se descarga ni se ejecuta código externo durante el envío.
 
-1. En un servidor con Node.js 22 o posterior, ejecuta `npm ci --omit=dev` y genera las claves una sola vez con `npm run push:keys`.
-2. Configura las variables de `.env.example`: claves pública y privada, `VAPID_SUBJECT` con un correo válido y `PUSH_RELAY_TOKEN` aleatorio de al menos 32 caracteres. Mantén privadas la clave privada y el token.
-3. Ejecuta `npm run push:relay` detrás de HTTPS. El endpoint de envío es `/push`; `/health` permite verificar el servicio. GitHub Pages solo aloja los archivos estáticos y no ejecuta este servidor.
-4. En **Configuración del proyecto → Propiedades del script** de Apps Script, establece `WEB_PUSH_PUBLIC_KEY`, `WEB_PUSH_RELAY_URL` (URL HTTPS terminada en `/push`) y `WEB_PUSH_RELAY_TOKEN`. Deben coincidir con los valores del relay.
-5. Ejecuta `installNotificationTrigger` una vez desde el editor y autoriza sus permisos. Es idempotente y crea un disparador cada minuto. Los avisos en segundo plano dependen de esa frecuencia, la red y las restricciones del sistema; no se garantiza entrega exacta al segundo. [Documentación de disparadores](https://developers.google.com/apps-script/guides/triggers/installable).
-6. Activa Alertas en cada dispositivo y realiza una prueba de vencimiento. Las suscripciones se restauran al ingresar; cerrar sesión o desactivar Alertas desuscribe ese dispositivo.
+Cada dispositivo debe pulsar **Alertas** y aceptar el permiso del navegador. Verá **Alertas completas** cuando su suscripción y el disparador estén activos. Si Google todavía no ha concedido permiso para crear disparadores, el sistema muestra **Alertas con app abierta** y explica el permiso pendiente. En ese caso, el propietario solo debe ejecutar `activarNotificaciones` desde el editor de Apps Script y aceptar la autorización de Google una vez. No debe introducir claves ni URLs. Esa función también sirve para reparar un disparador eliminado; no duplica el existente.
 
-El relay autentica las solicitudes, limita los proveedores de destino y descarta suscripciones expiradas. El estado de envío se guarda por registro y fecha de vencimiento, de modo que extender un tiempo permite un nuevo aviso. No se usan credenciales privadas en `app.js`. [Biblioteca Web Push](https://github.com/web-push-libs/web-push), [notificaciones del service worker](https://developer.mozilla.org/en-US/docs/Web/API/ServiceWorkerRegistration/showNotification).
+Con la app abierta hay avisos al quedar menos de dos minutos y al vencer tiempos de cualquier juego. Con la app cerrada, los avisos de vencimiento dependen del disparador de un minuto, la red, los permisos y las restricciones del dispositivo; no se garantiza entrega exacta al segundo. En iPhone/iPad puede ser necesario instalar la web en la pantalla de inicio y habilitar sus notificaciones. [Disparadores de Google](https://developers.google.com/apps-script/guides/triggers/installable), [Web Push en iOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
+
+Las suscripciones se restauran al ingresar y se renuevan si cambia la clave del servidor. Cerrar sesión o desactivar Alertas desuscribe ese dispositivo. El estado de envío se guarda por registro y fecha de vencimiento; extender un tiempo permite un nuevo aviso. El envío no bloquea las escrituras de registros mientras espera la red. Los destinos se restringen a los proveedores de notificaciones admitidos; las suscripciones expiradas se retiran y los errores temporales se reintentan.
+
+El formato cifrado sigue [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291) y VAPID usa ES256. Las primitivas provienen de [noble-curves](https://github.com/paulmillr/noble-curves) y [noble-ciphers](https://github.com/paulmillr/noble-ciphers), empaquetadas para el entorno de Apps Script. Para regenerar el bloque al modificar esas dependencias: `npm run build:push`. `npm run check:push` comprueba que el archivo está actualizado. Las pruebas verifican el descifrado con otra implementación y validan las firmas con la criptografía nativa de Node.
+
+Se conserva el relay anterior como opción de compatibilidad para instalaciones que ya lo tengan configurado. La instalación normal usa el envío directo de Apps Script.
 
 ## Verificación local
 
 ```sh
 npm ci
+npm run check:push
 npm test
 npx playwright install chromium
 npm run test:ui

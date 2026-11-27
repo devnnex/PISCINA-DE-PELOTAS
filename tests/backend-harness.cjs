@@ -20,19 +20,24 @@ class Sheet {
 }
 
 function createHarness() {
-  const sheets = new Map(); const props = new Map(); let locked = false;
+  const sheets = new Map(); const props = new Map(); const triggers = []; let locked = false;
   const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
   const spreadsheet = { getSheetByName: name => sheets.get(name), insertSheet: name => { const s = new Sheet([]); s.values = []; sheets.set(name, s); return s; } };
   const lock = { waitLock() { if (locked) throw new Error('Nested lock'); locked = true; }, tryLock() { if (locked) return false; locked = true; return true; }, releaseLock() { locked = false; } };
   const context = vm.createContext({
-    console, Date, Set, Map, Number, String, Array, Object, JSON, Math,
+    console,
     SpreadsheetApp: { getActive: () => spreadsheet, flush() {} },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: key => props.get(key) || null, setProperty: (key, value) => props.set(key, value) }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: key => props.get(key) || null, setProperty: (key, value) => props.set(key, value), setProperties: values => Object.entries(values).forEach(([key, value]) => props.set(key, value)) }) },
     LockService: { getScriptLock: () => lock },
-    Utilities: { DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (_, v) => [...crypto.createHash('sha256').update(String(v)).digest()], getUuid: () => crypto.randomUUID() },
+    Utilities: {
+      DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (_, v) => [...crypto.createHash('sha256').update(String(v)).digest()], getUuid: () => crypto.randomUUID(),
+      newBlob: value => ({ getBytes: () => [...Buffer.from(String(value), 'utf8')] }),
+      base64EncodeWebSafe: bytes => Buffer.from(bytes).toString('base64url'),
+      base64DecodeWebSafe: value => [...Buffer.from(value, 'base64url')]
+    },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: text => ({ text, setMimeType() { return this; } }) },
-    ScriptApp: { getProjectTriggers: () => [], newTrigger: () => ({ timeBased() { return this; }, everyMinutes() { return this; }, create() {} }) },
-    UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ sent: 1, failed: 0 }) }) }
+    ScriptApp: { getProjectTriggers: () => triggers, newTrigger: name => ({ timeBased() { return this; }, everyMinutes() { return this; }, create() { const trigger = { getHandlerFunction: () => name, getUniqueId: () => crypto.randomUUID() }; triggers.push(trigger); return trigger; } }) },
+    UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ sent: 1, failed: 0 }) }), fetchAll: requests => requests.map(() => ({ getResponseCode: () => 201 })) }
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'code.gs'), 'utf8'), context);
   context.setup_();
@@ -42,6 +47,6 @@ function createHarness() {
   user('operator-id', 'operator@example.com', 'admin', 'operator-token');
   const call = (action, data = {}, token = 'walter-token') => JSON.parse(context.handleRequest_({ parameter: {}, postData: { contents: JSON.stringify({ action, token, ...data }) } }).text);
   const record = (id, sectionId = 'game_pool') => ({ id, kidName: `Niño ${id}`, parentName: 'Responsable', parentPhone: '3001234567', durationMinutes: 15, price: 5000, startTime: Date.now(), endTime: Date.now() + 900000, isActive: true, sectionId, sectionName: sectionId === 'game_pool' ? 'Piscina de pelotas' : 'Carros', updatedAt: Date.now() });
-  return { context, sheets, props, call, put, hash, record };
+  return { context, sheets, props, triggers, call, put, hash, record };
 }
 module.exports = { createHarness };
