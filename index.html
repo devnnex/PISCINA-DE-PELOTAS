@@ -230,6 +230,7 @@
                                 <input type="hidden" id="section-id">
                                 <input type="text" id="section-name" required maxlength="36" placeholder="Nombre del juego">
                                 <input type="password" id="section-password" autocomplete="new-password" placeholder="Clave opcional">
+                                <label class="check-label"><input type="checkbox" id="section-clear-password"> Quitar la clave de este juego</label>
                                 <div class="service-form-actions">
                                     <button type="button" class="btn btn-secondary" id="cancel-section-edit">Cancelar</button>
                                     <button type="submit" class="btn btn-primary">Guardar sección</button>
@@ -247,9 +248,11 @@
                     </button>
                     <div id="users-panel" class="users-panel">
                         <form id="user-form" class="user-form">
+                            <input type="hidden" id="user-id">
                             <input type="email" id="user-email" required placeholder="correo@empresa.com">
                             <input type="password" id="user-password" required placeholder="Contraseña">
                             <button type="submit" class="btn btn-primary">Crear usuario</button>
+                            <button type="button" class="btn btn-secondary" id="cancel-user-edit" hidden>Cancelar edición</button>
                         </form>
                         <div id="users-list" class="users-list"></div>
                     </div>
@@ -343,6 +346,27 @@
                         <input type="tel" id="edit-parent-phone" required>
                     </div>
                     <div class="form-group">
+                        <label for="edit-record-section">Juego</label>
+                        <select id="edit-record-section" required></select>
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-record-service">Tarifa de referencia</label>
+                        <select id="edit-record-service"></select>
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-duration">Duración total (minutos)</label>
+                        <input type="number" id="edit-duration" required min="1">
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-price">Valor pagado (COP)</label>
+                        <input type="number" id="edit-price" required min="0" step="1">
+                    </div>
+                    <div class="form-group">
+                        <label for="edit-start-time">Fecha y hora de ingreso</label>
+                        <input type="datetime-local" id="edit-start-time" step="0.001" required>
+                    </div>
+                    <label class="check-label"><input type="checkbox" id="edit-is-active"> Tiempo activo</label>
+                    <div class="form-group">
                         <label>Tiempo Extra (Minutos)</label>
                         <input type="number" id="edit-extra-time" value="0" min="0">
                         <small>Añade tiempo extra sin cambiar el precio pagado.</small>
@@ -356,7 +380,7 @@
         </div>
 
         <div id="system-modal" class="modal-overlay system-modal-overlay" style="display: none;">
-            <div class="system-modal">
+            <div class="system-modal" role="dialog" aria-modal="true" aria-labelledby="system-modal-title" aria-describedby="system-modal-message">
                 <div class="system-modal-icon"><i class="ph ph-shield-check"></i></div>
                 <h2 id="system-modal-title">Confirmar</h2>
                 <p id="system-modal-message"></p>

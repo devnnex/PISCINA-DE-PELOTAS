@@ -1,4 +1,4 @@
-const CACHE_NAME = 'piscina-pwa-v2';
+const CACHE_NAME = 'piscina-pwa-v5';
 const APP_SHELL = [
   './',
   './index.html',
@@ -20,21 +20,27 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))))
+      .then(keys => Promise.all(keys.filter(key => key.startsWith('piscina-pwa-') && key !== CACHE_NAME).map(key => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+  const shellPaths = APP_SHELL.map(path => new URL(path, self.registration.scope).pathname);
+  if (!shellPaths.includes(url.pathname) && event.request.mode !== 'navigate') return;
   event.respondWith(
     fetch(event.request)
       .then(response => {
-        const copy = response.clone();
-        caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+        if (response.ok) {
+          const copy = response.clone();
+          event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy)));
+        }
         return response;
       })
-      .catch(() => caches.match(event.request).then(cached => cached || caches.match('./index.html')))
+      .catch(() => caches.match(event.request).then(cached => cached || (event.request.mode === 'navigate' ? caches.match('./index.html') : Response.error())))
   );
 });
 
@@ -62,9 +68,11 @@ self.addEventListener('notificationclick', event => {
   const targetUrl = event.notification.data || './index.html';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
-      const existing = clients.find(client => client.url.includes('index.html'));
-      if (existing) return existing.focus();
-      return self.clients.openWindow(targetUrl);
+      const safeUrl = new URL(targetUrl, self.registration.scope);
+      const target = safeUrl.origin === self.location.origin ? safeUrl.href : self.registration.scope;
+      const existing = clients.find(client => client.url.startsWith(self.registration.scope));
+      if (existing) { existing.postMessage({ type: 'refresh' }); return existing.focus(); }
+      return self.clients.openWindow(target);
     })
   );
 });

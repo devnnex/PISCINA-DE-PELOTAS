@@ -1,0 +1,16 @@
+{
+  "name": "piscina-de-pelotas",
+  "version": "5.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/backend.test.cjs tests/push-relay.test.cjs",
+    "test:ui": "node --test tests/ui.test.cjs",
+    "push:relay": "node --env-file-if-exists=.env tools/push-relay.mjs",
+    "push:keys": "web-push generate-vapid-keys --json"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": { "web-push": "4.0.0" },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

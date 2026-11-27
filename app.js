@@ -15,6 +15,16 @@ const DEFAULT_SECTIONS = [
 ];
 const cachedApp = JSON.parse(localStorage.getItem(APP_CACHE_KEY) || '{}');
 let runtimePushPublicKey = PUSH_PUBLIC_KEY;
+let stateRevision = '';
+let pendingMutations = 0;
+let mutationEpoch = 0;
+let liveSyncTimer;
+let liveSyncRunning = false;
+let liveSyncFailures = 0;
+let liveChannel;
+let pushReady = false;
+let legacySync = false;
+const READ_ACTIONS = new Set(['health', 'bootstrap', 'sync', 'getPushConfig', 'verifySectionPassword', 'listUsers']);
 const USE_LOCAL_RECORD_CACHE = !API_URL.trim();
 
 // State Management
@@ -43,15 +53,22 @@ let appState = {
     wakeLock: null,
     recoveredPasswords: {}
 };
+appState.historyPage = 1;
+appState.historyPageSize = 40;
+appState.historySelection = new Set();
+appState.soonAlerted = new Set();
+appState.adminPanel = 'history';
+appState.deletingRecords = false;
 
 function saveState() {
-    localStorage.setItem('piscinaRecords', JSON.stringify(appState.records));
+    if (USE_LOCAL_RECORD_CACHE) localStorage.setItem('piscinaRecords', JSON.stringify(appState.records));
+    else localStorage.removeItem('piscinaRecords');
     saveAppCache();
 }
 
 function saveAppCache() {
     localStorage.setItem(APP_CACHE_KEY, JSON.stringify({
-        records: appState.records,
+        records: USE_LOCAL_RECORD_CACHE ? appState.records : [],
         users: appState.users,
         services: appState.services,
         sections: appState.sections,
@@ -73,31 +90,44 @@ function setLoading(isLoading) {
 
 async function apiRequest(action, data = {}) {
     if (!isRemoteMode()) return null;
-
+    const mutation = !READ_ACTIONS.has(action);
+    if (mutation) { pendingMutations++; mutationEpoch++; }
     const controller = new AbortController();
+    const requestToken = data.token || appState.token;
     const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     try {
         const response = await fetch(API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ action, token: appState.token, ...data }),
+            body: JSON.stringify({ action, token: requestToken, ...data }),
             signal: controller.signal
         });
         const result = await response.json();
-        if (!result.ok) throw new Error(result.error || 'Error en el API');
+        if (!result.ok) {
+            const error = new Error(result.error || 'Error en el API');
+            error.code = result.code;
+            if (error.code === 'AUTH_REQUIRED' && requestToken === appState.token) clearAuthenticatedState();
+            throw error;
+        }
         return result;
     } catch (error) {
         if (error.name === 'AbortError') throw new Error('El servidor tardo demasiado. Intenta de nuevo cuando la conexion este estable.');
         throw error;
     } finally {
         clearTimeout(timeout);
+        if (mutation) {
+            pendingMutations--;
+            mutationEpoch++;
+            liveChannel?.postMessage({ type: 'changed' });
+            scheduleLiveSync(250);
+        }
     }
 }
 
 async function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return null;
     try {
-        return await navigator.serviceWorker.register('sw.js');
+        return await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
     } catch (error) {
         return null;
     }
@@ -136,15 +166,19 @@ async function getRuntimePushPublicKey() {
 
 function syncExpiredPushAlerts(recordIds) {
     if (!recordIds.length || !isRemoteMode() || !appState.token) return;
-    apiRequest('sendExpiredPushAlerts', { recordIds }).catch(() => null);
+    const needsFallback = pushReady;
+    apiRequest('sendExpiredPushAlerts', { recordIds }).then(result => {
+        if (needsFallback && result.relayReady === false) notifyExpiredRecords(recordIds, true);
+    }).catch(() => { if (needsFallback) notifyExpiredRecords(recordIds, true); });
 }
 
 function applyRemoteState(result) {
+    if (result.user) appState.currentUser = result.user;
     if (result.needsSetup !== undefined) {
         appState.needsSetup = !!result.needsSetup;
         renderLoginMode();
     }
-    if (result.sections) {
+    if (result.sections && JSON.stringify(result.sections) !== JSON.stringify(appState.sections)) {
         appState.sections = normalizeSections(result.sections);
         ensureActiveSection();
         renderSectionSwitcher();
@@ -160,22 +194,26 @@ function applyRemoteState(result) {
         appState.records.forEach(record => {
             if (pendingFinishIds.has(record.id)) record.isActive = false;
         });
+        const existingIds = new Set(appState.records.map(r => r.id));
+        appState.finishQueue = appState.finishQueue.filter(item => existingIds.has(item.id));
+        appState.historySelection = new Set([...appState.historySelection].filter(id => existingIds.has(id)));
+        persistFinishQueue();
         saveState();
     }
-    if (result.services) {
+    if (result.services && JSON.stringify(result.services) !== JSON.stringify(appState.services)) {
         appState.services = normalizeServices(result.services);
         renderServiceOptions();
         renderServices();
     }
-    if (result.settings) {
+    if (result.settings && JSON.stringify(result.settings) !== JSON.stringify(appState.settings)) {
         appState.settings = { ...appState.settings, ...result.settings };
         applyBranding();
     }
-    if (result.users) {
+    if (result.users && JSON.stringify(result.users) !== JSON.stringify(appState.users)) {
         appState.users = result.users;
         renderUsers();
     }
-    if (result.user) appState.currentUser = result.user;
+    if (result.records && result.revision) stateRevision = result.revision;
     applyRoleVisibility();
     renderSessionUser();
     saveAppCache();
@@ -263,6 +301,7 @@ const cancelEditBtn = document.getElementById('cancel-edit');
 // Initialize
 async function init() {
     repairStaticTextEncoding();
+    setupAdminWorkspace();
     registerServiceWorker();
     applyTheme();
     applyBranding();
@@ -286,6 +325,7 @@ async function init() {
     setupSystemAdmin();
     setupBatchSelection();
     setupAssistant();
+    setupLiveSync();
     startGlobalTimer();
     await bootstrapApp();
     await ensureUnlockedActiveSection();
@@ -295,13 +335,13 @@ async function init() {
 }
 
 // Format Currency
-const formatCurrency = (amount) => {
-    return new Intl.NumberFormat('es-CO', {
+const currencyFormatter = new Intl.NumberFormat('es-CO', {
         style: 'currency',
         currency: 'COP',
         minimumFractionDigits: 0
-    }).format(amount);
-};
+});
+const historySearchDateFormatter = new Intl.DateTimeFormat('es-CO', { dateStyle: 'short', timeStyle: 'short' });
+const formatCurrency = amount => currencyFormatter.format(amount);
 
 function parseCurrencyValue(value) {
     return Number(String(value || '').replace(/[^\d]/g, '')) || 0;
@@ -351,11 +391,11 @@ function applyBranding() {
     document.querySelectorAll('[data-app-name]').forEach(element => {
         element.textContent = appName.toUpperCase();
     });
-    if (appNameInput) appNameInput.value = appName;
+    if (appNameInput && !settingsForm?.classList.contains('is-editing')) appNameInput.value = appName;
 }
 
 function normalizeServices(services) {
-    const source = Array.isArray(services) && services.length ? services : DEFAULT_SERVICES;
+    const source = Array.isArray(services) ? services : DEFAULT_SERVICES;
     return source.map(service => ({
         id: String(service.id || `svc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
         name: String(service.name || `${Number(service.durationMinutes || 0)} Minutos`).trim(),
@@ -368,7 +408,7 @@ function normalizeServices(services) {
 }
 
 function normalizeSections(sections) {
-    const source = Array.isArray(sections) && sections.length ? sections : DEFAULT_SECTIONS;
+    const source = Array.isArray(sections) ? sections : DEFAULT_SECTIONS;
     const normalized = source.map((section, index) => ({
         id: String(section.id || `game_${Date.now()}_${index}`).trim(),
         name: String(section.name || `Juego ${index + 1}`).trim().slice(0, 36),
@@ -378,12 +418,11 @@ function normalizeSections(sections) {
         createdAt: Number(section.createdAt || 0),
         updatedAt: Number(section.updatedAt || 0)
     })).filter(section => section.id && section.name).slice(0, 5);
-    return normalized.length ? normalized : DEFAULT_SECTIONS;
+    return normalized;
 }
 
 function getActiveSections() {
-    const sections = normalizeSections(appState.sections).filter(section => section.active);
-    return sections.length ? sections : [normalizeSections(appState.sections)[0]];
+    return normalizeSections(appState.sections).filter(section => section.active || isAdmin());
 }
 
 function getCurrentSection() {
@@ -391,15 +430,15 @@ function getCurrentSection() {
 }
 
 function getSectionName(sectionId = appState.activeSectionId) {
-    const section = normalizeSections(appState.sections).find(item => item.id === sectionId) || DEFAULT_SECTIONS[0];
-    return section.name;
+    const section = normalizeSections(appState.sections).find(item => item.id === sectionId);
+    return section?.name || 'Sin juegos';
 }
 
 function ensureActiveSection() {
     appState.sections = normalizeSections(appState.sections);
     const activeSections = getActiveSections();
     if (!activeSections.some(section => section.id === appState.activeSectionId)) {
-        appState.activeSectionId = activeSections[0]?.id || DEFAULT_SECTION_ID;
+        appState.activeSectionId = activeSections[0]?.id || '';
     }
     localStorage.setItem('piscinaActiveSectionId', appState.activeSectionId);
 }
@@ -421,7 +460,7 @@ function sectionUnlockKey(id) {
 }
 
 function isSectionUnlocked(section) {
-    return !(section.hasPassword || section.passwordHash) || sessionStorage.getItem(sectionUnlockKey(section.id)) === 'true';
+    return !section || isAdmin() || !(section.hasPassword || section.passwordHash) || sessionStorage.getItem(sectionUnlockKey(section.id)) === String(section.updatedAt);
 }
 
 async function hashSectionPassword(value) {
@@ -455,7 +494,7 @@ async function requestSectionAccess(section) {
             showAlert('La clave de esta sección no coincide.', 'Acceso denegado', 'warning');
             return false;
         }
-        sessionStorage.setItem(sectionUnlockKey(section.id), 'true');
+        sessionStorage.setItem(sectionUnlockKey(section.id), String(section.updatedAt));
         return true;
     } catch (error) {
         showAlert(error.message, 'No se pudo validar', 'danger');
@@ -470,12 +509,16 @@ async function switchSection(id) {
     appState.activeSectionId = section.id;
     appState.activePage = 1;
     appState.activeSearchTerm = '';
+    appState.historyPage = 1;
+    appState.historySelection.clear();
     if (activeSearchInput) activeSearchInput.value = '';
     localStorage.setItem('piscinaActiveSectionId', section.id);
     renderSectionSwitcher();
     renderActiveKids();
     updateAdminDashboard(getCurrentHistoryFilterType());
     saveAppCache();
+    animateContent(document.querySelector('.admin-pane.active'));
+    animateContent(activeKidsGrid);
 }
 
 async function ensureUnlockedActiveSection() {
@@ -512,13 +555,14 @@ function renderSectionSwitcher() {
 
 function renderServiceOptions() {
     if (!timeSelect) return;
+    const previousSelection = timeSelect.value;
     const activeServices = normalizeServices(appState.services).filter(service => service.active);
-    const services = activeServices.length ? activeServices : DEFAULT_SERVICES;
-    timeSelect.innerHTML = services.map((service, index) => `
+    timeSelect.innerHTML = activeServices.map((service, index) => `
         <option value="${escapeHTML(service.id)}" ${index === 0 ? 'selected' : ''}>
             ${escapeHTML(service.name)} - ${Number(service.durationMinutes)} min - ${formatCurrency(service.price)}
         </option>
     `).join('');
+    if (activeServices.some(service => service.id === previousSelection)) timeSelect.value = previousSelection;
 }
 
 function getSelectedService() {
@@ -616,6 +660,13 @@ async function requestWakeLock() {
 }
 
 async function requestNotificationAccess() {
+    if (appState.notificationsEnabled && getNotificationPermission() === 'granted') {
+        appState.notificationsEnabled = false;
+        localStorage.setItem(NOTIFICATION_PREF_KEY, 'false');
+        updateNotificationButton();
+        await disablePushForDevice().catch(() => showToast('Se reintentará desactivar el envío remoto cuando vuelva la conexión.'));
+        return;
+    }
     unlockAlarmNow();
     if (!('Notification' in window)) {
         showAlert('Este navegador no soporta notificaciones web.', 'No disponible', 'warning');
@@ -634,13 +685,7 @@ async function requestNotificationAccess() {
     updateNotificationButton();
     if (permission === 'granted') {
         requestWakeLock();
-        subscribeToPushNotifications()
-            .then(subscription => {
-                if (subscription && isRemoteMode() && appState.token) {
-                    apiRequest('savePushSubscription', { subscription: subscription.toJSON() }).catch(() => null);
-                }
-            })
-            .catch(() => null);
+        await restorePushSubscription();
         sendBrowserNotification('Alertas activadas', 'La app avisara cuando un tiempo termine.');
         playAlarm(1);
     }
@@ -655,16 +700,13 @@ function setupNotifications() {
     });
 }
 
-function sendBrowserNotification(title, body) {
+async function sendBrowserNotification(title, body, tag = '') {
     if (!appState.notificationsEnabled || getNotificationPermission() !== 'granted') return;
+    const options = { body, icon: 'images/logo.png', badge: 'images/logo.png', tag: tag || 'piscina-info', requireInteraction: true, data: './index.html' };
     try {
-        const notification = new Notification(title, {
-            body,
-            icon: 'images/logo.png',
-            badge: 'images/logo.png',
-            requireInteraction: true,
-            silent: false
-        });
+        const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null;
+        if (registration?.active) { await registration.showNotification(title, options); return; }
+        const notification = new Notification(title, options);
         notification.onclick = () => {
             window.focus();
             notification.close();
@@ -672,12 +714,44 @@ function sendBrowserNotification(title, body) {
     } catch (err) {}
 }
 
-function notifyExpiredRecords(ids) {
+function notifyExpiredRecords(ids, forceLocal = false) {
     const records = ids.map(id => appState.records.find(record => record.id === id)).filter(Boolean);
     if (!records.length) return;
-    const names = records.map(record => record.kidName).join(', ');
-    const title = records.length === 1 ? 'Tiempo terminado' : `${records.length} tiempos terminados`;
-    sendBrowserNotification(title, `${names} ${records.length === 1 ? 'ya finalizo su tiempo.' : 'ya finalizaron su tiempo.'}`);
+    if (pushReady && navigator.onLine && !forceLocal) return; // The relay delivers to every subscribed device.
+    if (records.length > 3) {
+        sendBrowserNotification(`${records.length} tiempos terminados`, `${records.slice(0, 3).map(r => r.kidName).join(', ')} y ${records.length - 3} más.`, `expired-batch-${records[0].id}-${records[0].endTime}`);
+    } else records.forEach(record => sendBrowserNotification('Tiempo terminado', `${record.kidName} · ${record.sectionName || getSectionName(record.sectionId)} · Ya terminó su tiempo.`, `expired-${record.id}-${record.endTime}`));
+}
+
+async function restorePushSubscription() {
+    if (!appState.token || !appState.notificationsEnabled || getNotificationPermission() !== 'granted') return;
+    try {
+        const config = await apiRequest('getPushConfig');
+        runtimePushPublicKey = config.publicKey || '';
+        if (!config.relayReady || !runtimePushPublicKey) {
+            pushReady = false;
+            showToast('Alertas activas mientras la app esté abierta. Falta configurar el envío en segundo plano.');
+            return;
+        }
+        const registration = await registerServiceWorker();
+        if (!registration) return;
+        const subscription = await subscribeToPushNotifications();
+        if (subscription) {
+            await apiRequest('savePushSubscription', { subscription: subscription.toJSON() });
+            pushReady = true;
+        }
+    } catch (error) {
+        pushReady = false;
+        showToast('Alertas locales activas; se reintentará la conexión de notificaciones.');
+    }
+}
+
+async function disablePushForDevice(token = appState.token) {
+    if (!('serviceWorker' in navigator)) return;
+    const registration = await navigator.serviceWorker.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription();
+    try { if (subscription && token) await apiRequest('removePushSubscription', { endpoint: subscription.endpoint, token }); }
+    finally { if (subscription) await subscription.unsubscribe(); pushReady = false; }
 }
 
 function unlockAlarmNow() {
@@ -716,11 +790,14 @@ function setAuthenticated(isAuthenticated) {
 }
 
 function isAdmin() {
-    return appState.currentUser?.role === 'admin';
+    const user = appState.currentUser;
+    return user?.canManage === true || (user?.canManage === undefined && user?.role === 'admin' && String(user.email || '').toLowerCase().split('@')[0] === 'walter');
 }
 
 function applyRoleVisibility() {
     document.body.classList.toggle('is-admin', isAdmin());
+    if (!isAdmin() && appState.adminPanel !== 'history') showAdminPanel('history');
+    if (addKidBtn) addKidBtn.disabled = !getCurrentSection()?.active || !appState.services.some(s => s.active);
 }
 
 function getSessionLabel() {
@@ -740,16 +817,29 @@ function renderSessionUser() {
     });
 }
 
-function showSystemModal({ title = 'Aviso', message = '', type = 'info', confirmText = 'OK', cancelText = '', danger = false } = {}) {
+function showSystemModal({ title = 'Aviso', message = '', type = 'info', confirmText = 'OK', cancelText = '', danger = false, requiredText = '' } = {}) {
     if (!systemModal || !systemModalTitle || !systemModalMessage || !systemModalActions) {
-        return Promise.resolve(true);
+        return Promise.resolve(false);
     }
     return new Promise(resolve => {
+        const previousFocus = document.activeElement;
         const close = (value) => {
             systemModal.style.display = 'none';
             systemModal.classList.remove('is-danger', 'is-warning', 'is-success');
             systemModalActions.innerHTML = '';
+            systemModalMessage.querySelector('input')?.remove();
+            systemModal.removeEventListener('keydown', onKeydown);
+            previousFocus?.focus();
             resolve(value);
+        };
+        const onKeydown = event => {
+            if (event.key === 'Escape') { event.preventDefault(); close(false); }
+            if (event.key === 'Tab') {
+                const controls = [...systemModal.querySelectorAll('button:not(:disabled), input')];
+                const first = controls[0]; const last = controls[controls.length - 1];
+                if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+                else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+            }
         };
         systemModal.classList.toggle('is-danger', danger || type === 'danger');
         systemModal.classList.toggle('is-warning', type === 'warning');
@@ -773,10 +863,23 @@ function showSystemModal({ title = 'Aviso', message = '', type = 'info', confirm
         confirmBtn.type = 'button';
         confirmBtn.className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
         confirmBtn.textContent = confirmText;
+        if (requiredText) {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.autocomplete = 'off';
+            input.spellcheck = false;
+            input.setAttribute('aria-label', `Escribe ${requiredText} para confirmar`);
+            input.placeholder = requiredText;
+            input.className = 'destructive-confirm-input';
+            confirmBtn.disabled = true;
+            input.addEventListener('input', () => { confirmBtn.disabled = input.value.trim() !== requiredText; });
+            systemModalMessage.append(input);
+        }
         confirmBtn.addEventListener('click', () => close(true), { once: true });
         systemModalActions.appendChild(confirmBtn);
         systemModal.style.display = 'flex';
-        setTimeout(() => confirmBtn.focus(), 40);
+        systemModal.addEventListener('keydown', onKeydown);
+        setTimeout(() => (systemModal.querySelector('input') || systemModalActions.querySelector('button')).focus(), 40);
     });
 }
 
@@ -787,7 +890,7 @@ const confirmAction = (message, title = 'Confirmar', confirmText = 'OK', danger 
 
 function guardAdminAction() {
     if (isAdmin()) return true;
-    showAlert('Solo administradores pueden realizar esta accion.', 'Solo administradores', 'warning');
+    showAlert('Solo Walter puede editar o eliminar esta información.', 'Acceso restringido', 'warning');
     return false;
 }
 
@@ -810,20 +913,25 @@ function renderLoginMode() {
 
 function queueBackgroundBootstrap(delay = 120) {
     setTimeout(() => {
+        const epoch = mutationEpoch;
+        const token = appState.token;
         apiRequest('bootstrap').then(async remote => {
+            if (epoch !== mutationEpoch || pendingMutations || token !== appState.token) { scheduleLiveSync(100); return; }
             applyRemoteState(remote);
             await ensureUnlockedActiveSection();
             renderActiveKids();
             updateAdminDashboard(getCurrentHistoryFilterType());
             processFinishQueue();
+            restorePushSubscription();
         }).catch(() => updateSyncStatus());
     }, delay);
 }
 
 async function bootstrapApp() {
     if (!isRemoteMode()) {
-        appState.currentUser = { email: 'local', role: 'admin', active: true };
+        appState.currentUser = { email: 'local', role: 'user', canManage: false, active: true };
         setAuthenticated(true);
+        restorePushSubscription();
         applyRemoteState({ services: appState.services, sections: appState.sections, settings: appState.settings });
         return;
     }
@@ -852,13 +960,9 @@ async function bootstrapApp() {
         const result = await apiRequest('bootstrap');
         applyRemoteState(result);
         setAuthenticated(true);
+        restorePushSubscription();
     } catch (err) {
-        localStorage.removeItem('piscinaToken');
-        appState.token = '';
-        appState.currentUser = null;
-        appState.records = [];
-        setAuthenticated(false);
-        renderLoginMode();
+        if (err.code === 'AUTH_REQUIRED') clearAuthenticatedState();
         if (loginError) loginError.textContent = err.message;
         updateSyncStatus();
     } finally {
@@ -894,11 +998,11 @@ function setupAuth() {
         }
     });
 
-    logoutBtn.addEventListener('click', () => {
-        localStorage.removeItem('piscinaToken');
-        appState.token = '';
-        appState.currentUser = null;
-        setAuthenticated(false);
+    logoutBtn.addEventListener('click', async () => {
+        const token = appState.token;
+        clearAuthenticatedState();
+        await disablePushForDevice(token).catch(() => null);
+        await apiRequest('logout', { token }).catch(() => null);
     });
 }
 
@@ -920,8 +1024,8 @@ function renderUsers() {
         const activityCount = Number(user.activityCount || 0);
         const isLowActivity = user.role !== 'admin' && activityCount <= 1;
         const isPendingUser = String(user.id || '').startsWith('pending_');
-        const canDeleteUser = appState.currentUser?.role === 'admin' && user.role !== 'admin' && user.id !== appState.currentUser?.id && !isPendingUser;
-        const canRecoverPassword = appState.currentUser?.role === 'admin' && user.role !== 'admin' && !isPendingUser;
+        const canDeleteUser = isAdmin() && !user.canManage && user.id !== appState.currentUser?.id && !isPendingUser;
+        const canRecoverPassword = canDeleteUser;
         const recovered = appState.recoveredPasswords[user.id];
         const passwordText = recovered?.revealed ? recovered.password : '********';
         const passwordIcon = recovered?.revealed ? 'ph-eye-slash' : 'ph-eye';
@@ -955,7 +1059,8 @@ function renderUsers() {
                 ${passwordRecovery}
             </div>
             <div class="user-actions">
-                <button class="btn ${user.active ? 'btn-secondary' : 'btn-primary'}" onclick="toggleUserAccess('${user.id}', ${!user.active})">
+                ${isAdmin() && !isPendingUser ? `<button type="button" class="history-print-btn" onclick="editUser('${user.id}')" aria-label="Editar usuario"><i class="ph ph-pencil-simple"></i></button>` : ''}
+                <button class="btn ${user.active ? 'btn-secondary' : 'btn-primary'}" onclick="toggleUserAccess('${user.id}', ${!user.active})" ${user.canManage ? 'disabled' : ''}>
                     ${user.active ? 'Quitar acceso' : 'Activar'}
                 </button>
                 ${deleteButton}
@@ -965,12 +1070,7 @@ function renderUsers() {
     });
 }
 function setAdminAccordion(section, forceOpen = false) {
-    const openSystem = section === 'system' ? (forceOpen || !systemPanel.classList.contains('open')) : false;
-    const openUsers = section === 'users' ? (forceOpen || !usersPanel.classList.contains('open')) : false;
-    systemPanel.classList.toggle('open', openSystem);
-    systemToggle.classList.toggle('open', openSystem);
-    usersPanel.classList.toggle('open', openUsers);
-    usersToggle.classList.toggle('open', openUsers);
+    showAdminPanel(section === 'users' ? 'users' : 'brand');
 }
 
 function openPasswordModal() {
@@ -1024,10 +1124,11 @@ function setupPasswordChangeModal() {
         }
         const submitButton = passwordChangeForm.querySelector('button[type="submit"]');
         submitButton.disabled = true;
-        closePasswordModal();
-        showAlert('Clave actualizada correctamente.', 'Clave guardada', 'success');
         try {
-            await apiRequest('changeOwnPassword', { currentPassword, newPassword });
+            const result = await apiRequest('changeOwnPassword', { currentPassword, newPassword });
+            if (result.token) { appState.token = result.token; localStorage.setItem('piscinaToken', result.token); }
+            closePasswordModal();
+            showAlert('Clave actualizada correctamente.', 'Clave guardada', 'success');
         } catch (err) {
             showAlert(err.message, 'No se pudo cambiar', 'danger');
         } finally {
@@ -1037,6 +1138,7 @@ function setupPasswordChangeModal() {
 }
 
 function setupUserAdmin() {
+    document.getElementById('cancel-user-edit').addEventListener('click', resetUserForm);
     usersToggle.addEventListener('click', () => {
         setAdminAccordion('users');
     });
@@ -1050,6 +1152,20 @@ function setupUserAdmin() {
         }
         const email = document.getElementById('user-email').value.trim().toLowerCase();
         const password = document.getElementById('user-password').value;
+        const editId = document.getElementById('user-id').value;
+        if (editId) {
+            const button = userForm.querySelector('[type="submit"]');
+            button.disabled = true;
+            try {
+                const result = await apiRequest('updateUser', { user: { id: editId, email } });
+                appState.users = appState.users.map(user => user.id === editId ? result.updatedUser : user);
+                if (appState.currentUser.id === editId) appState.currentUser = result.updatedUser;
+                renderUsers(); renderSessionUser(); saveAppCache(); resetUserForm();
+                showToast('Usuario actualizado');
+            } catch (error) { showAlert(error.message, 'No se pudo actualizar', 'danger'); }
+            finally { button.disabled = false; }
+            return;
+        }
         if (!email || !password) return;
         if (appState.users.some(user => String(user.email).toLowerCase() === email)) {
             showAlert('Ese usuario ya existe.', 'Usuario existente', 'warning');
@@ -1069,7 +1185,6 @@ function setupUserAdmin() {
         renderUsers();
         saveAppCache();
         userForm.reset();
-        showAlert('Usuario creado.', 'Usuario creado', 'success');
         try {
             const result = await apiRequest('createUser', {
                 user: {
@@ -1080,6 +1195,7 @@ function setupUserAdmin() {
             appState.users = appState.users.map(user => user.id === optimisticUser.id ? result.user : user);
             renderUsers();
             saveAppCache();
+            showToast('Usuario creado');
         } catch (err) {
             appState.users = appState.users.filter(user => user.id !== optimisticUser.id);
             renderUsers();
@@ -1088,6 +1204,29 @@ function setupUserAdmin() {
         }
     });
 }
+
+function resetUserForm() {
+    userForm.reset();
+    document.getElementById('user-id').value = '';
+    document.getElementById('user-password').required = true;
+    document.getElementById('user-password').hidden = false;
+    document.getElementById('cancel-user-edit').hidden = true;
+    userForm.querySelector('[type="submit"]').textContent = 'Crear usuario';
+}
+
+window.editUser = function(id) {
+    if (!guardAdminAction()) return;
+    const user = appState.users.find(item => item.id === id);
+    if (!user) return;
+    showAdminPanel('users');
+    document.getElementById('user-id').value = id;
+    document.getElementById('user-email').value = user.email;
+    document.getElementById('user-password').required = false;
+    document.getElementById('user-password').hidden = true;
+    document.getElementById('cancel-user-edit').hidden = false;
+    userForm.querySelector('[type="submit"]').textContent = 'Guardar usuario';
+    document.getElementById('user-email').focus();
+};
 
 function setupSystemAdmin() {
     setAppNameEditing(false);
@@ -1117,12 +1256,12 @@ function setupSystemAdmin() {
             applyBranding();
             saveAppCache();
             setAppNameEditing(false);
-            showSettingsSavedFeedback();
             try {
                 if (isRemoteMode()) {
                     const result = await apiRequest('saveSettings', { settings: appState.settings });
                     applyRemoteState(result);
                 }
+                showSettingsSavedFeedback();
             } catch (err) {
                 appState.settings = previous;
                 applyBranding();
@@ -1145,7 +1284,11 @@ function setupSystemAdmin() {
                 active: existing ? existing.active : true
             };
             if (!service.name || service.durationMinutes <= 0 || service.price < 0) return;
-            await saveService(service);
+            const button = serviceForm.querySelector('[type="submit"]');
+            button.disabled = true;
+            const saved = await saveService(service);
+            button.disabled = false;
+            if (!saved) return;
             animateButtonSuccess(serviceForm.querySelector('button[type="submit"]'), 'Guardada');
             resetServiceForm();
         });
@@ -1176,7 +1319,17 @@ function setupSystemAdmin() {
                 section.passwordHash = existing.passwordHash || '';
                 section.hasPassword = !!(existing.hasPassword || existing.passwordHash);
             }
-            await saveSection(section);
+            if (document.getElementById('section-clear-password').checked) {
+                section.clearPassword = true;
+                section.passwordHash = '';
+                section.hasPassword = false;
+                delete section.password;
+            }
+            const button = sectionForm.querySelector('[type="submit"]');
+            button.disabled = true;
+            const saved = await saveSection(section);
+            button.disabled = false;
+            if (!saved) return;
             animateButtonSuccess(sectionForm.querySelector('button[type="submit"]'), 'Guardada');
             resetSectionForm();
         });
@@ -1210,11 +1363,14 @@ async function saveService(service) {
             const result = await apiRequest('saveService', { service });
             applyRemoteState(result);
         }
+        return true;
     } catch (err) {
         appState.services = previous;
         renderServiceOptions();
         renderServices();
+        saveAppCache();
         showAlert(err.message, 'No se pudo guardar', 'danger');
+        return false;
     }
 }
 
@@ -1236,17 +1392,21 @@ async function saveSection(section) {
             const result = await apiRequest('saveSection', { section });
             applyRemoteState(result);
         }
+        return true;
     } catch (err) {
         appState.sections = previous;
         ensureActiveSection();
         renderSectionSwitcher();
         renderSections();
+        saveAppCache();
         showAlert(err.message, 'No se pudo guardar', 'danger');
+        return false;
     }
 }
 
 window.editService = function(id) {
     if (!guardAdminAction()) return;
+    showAdminPanel('tariffs');
     const service = appState.services.find(item => item.id === id);
     if (!service) return;
     serviceIdInput.value = service.id;
@@ -1286,11 +1446,13 @@ window.deleteService = async function(id) {
 
 window.editSection = function(id) {
     if (!guardAdminAction()) return;
+    showAdminPanel('games');
     const section = appState.sections.find(item => item.id === id);
     if (!section) return;
     sectionIdInput.value = section.id;
     sectionNameInput.value = section.name;
     sectionPasswordInput.value = '';
+    document.getElementById('section-clear-password').checked = false;
     sectionPasswordInput.placeholder = section.hasPassword || section.passwordHash ? 'Dejar vacía para conservar clave' : 'Clave opcional';
     sectionNameInput.focus();
 };
@@ -1312,20 +1474,15 @@ window.deleteSection = async function(id) {
     const sections = normalizeSections(appState.sections);
     const section = sections.find(item => item.id === id);
     if (!section) return;
-    if (sections.length <= 1) {
-        showAlert('Debe existir al menos una sección.', 'Sección requerida', 'warning');
-        return;
-    }
-    if (appState.records.some(record => getRecordSectionId(record) === id)) {
-        showAlert('Esta sección tiene registros. Ocúltala si ya no la usarás.', 'No se puede eliminar', 'warning');
-        return;
-    }
-    if (!await confirmAction(`Seguro que deseas eliminar ${section.name}?`, 'Eliminar sección', 'Eliminar', true)) return;
+    const count = appState.records.filter(record => getRecordSectionId(record) === id).length;
+    if (!await confirmAction(`Eliminarás el juego «${section.name}». Sus ${count} registros se conservarán en el historial de «Todos los juegos». Puedes borrarlos desde allí. Esta acción no requiere el PIN y no se puede deshacer.`, 'Eliminar juego', 'Eliminar juego', true)) return;
     const previous = [...appState.sections.map(item => ({ ...item }))];
     appState.sections = appState.sections.filter(item => item.id !== id);
     ensureActiveSection();
     renderSectionSwitcher();
     renderSections();
+    renderActiveKids();
+    updateAdminDashboard(getCurrentHistoryFilterType());
     saveAppCache();
     try {
         if (isRemoteMode()) {
@@ -1337,6 +1494,8 @@ window.deleteSection = async function(id) {
         ensureActiveSection();
         renderSectionSwitcher();
         renderSections();
+        renderActiveKids();
+        updateAdminDashboard(getCurrentHistoryFilterType());
         showAlert(err.message, 'No se pudo eliminar', 'danger');
     }
 };
@@ -1372,7 +1531,7 @@ window.deleteUser = async function(id) {
     }
     const target = appState.users.find(user => user.id === id);
     if (!target) return;
-    if (target.role === 'admin' || target.id === appState.currentUser?.id) {
+    if (target.canManage || target.id === appState.currentUser?.id) {
         showAlert('Este usuario no se puede eliminar.', 'Acción protegida', 'warning');
         return;
     }
@@ -1399,7 +1558,7 @@ window.recoverUserPassword = async function(id) {
         return;
     }
     const target = appState.users.find(user => user.id === id);
-    if (!target || target.role === 'admin') return;
+    if (!target || target.canManage) return;
 
     const recovered = appState.recoveredPasswords[id];
     if (recovered?.revealed) {
@@ -1555,6 +1714,10 @@ function setupForms() {
 
     addKidForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (!getCurrentSection() || !appState.services.some(s => s.active)) {
+            showAlert('Walter debe crear un juego visible y una tarifa activa antes de registrar ingresos.', 'Configuración pendiente', 'warning');
+            return;
+        }
         
         const submitBtn = addKidForm.querySelector('button[type="submit"]');
         submitBtn.disabled = true;
@@ -1617,6 +1780,12 @@ function setupForms() {
     });
 
     // Edit Form
+    document.getElementById('edit-record-service').addEventListener('change', event => {
+        const service = appState.services.find(s => s.id === event.target.value);
+        if (!service) return;
+        document.getElementById('edit-duration').value = service.durationMinutes;
+        document.getElementById('edit-price').value = service.price;
+    });
     cancelEditBtn.addEventListener('click', () => {
         editModal.style.display = 'none';
         editKidForm.reset();
@@ -1624,6 +1793,7 @@ function setupForms() {
 
     editKidForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (!guardAdminAction()) return;
         const id = document.getElementById('edit-id').value;
         const recordIndex = appState.records.findIndex(r => r.id === id);
         
@@ -1635,8 +1805,20 @@ function setupForms() {
                 appState.records[recordIndex].parentName = document.getElementById('edit-parent-name').value;
                 appState.records[recordIndex].parentPhone = document.getElementById('edit-parent-phone').value;
                 appState.records[recordIndex].updatedAt = Date.now();
+                appState.records[recordIndex].expectedUpdatedAt = Number(editKidForm.dataset.recordVersion);
                 appState.records[recordIndex].syncState = isRemoteMode() ? 'saving' : 'synced';
                 
+                const edited = appState.records[recordIndex];
+                edited.sectionId = document.getElementById('edit-record-section').value;
+                edited.sectionName = appState.sections.find(s => s.id === edited.sectionId)?.name || edited.sectionName;
+                edited.serviceId = document.getElementById('edit-record-service').value;
+                edited.serviceName = appState.services.find(s => s.id === edited.serviceId)?.name || edited.serviceName;
+                edited.durationMinutes = Number(document.getElementById('edit-duration').value);
+                edited.price = Number(document.getElementById('edit-price').value);
+                edited.startTime = new Date(document.getElementById('edit-start-time').value).getTime();
+                edited.endTime = edited.startTime + edited.durationMinutes * 60000;
+                edited.isActive = document.getElementById('edit-is-active').checked;
+                if (!Number.isFinite(edited.startTime) || !Number.isFinite(edited.durationMinutes) || edited.durationMinutes <= 0 || !Number.isFinite(edited.price) || edited.price < 0) throw new Error('Revisa fecha, duración y valor.');
                 const extraTime = parseInt(document.getElementById('edit-extra-time').value) || 0;
                 if (extraTime > 0) {
                     appState.records[recordIndex].durationMinutes += extraTime;
@@ -1726,7 +1908,7 @@ function renderActiveKidsLegacy() {
                 ${displayTime}
             </div>
             <div class="kid-actions">
-                <button onclick="editRecord('${record.id}')"><i class="ph ph-pencil-simple"></i> Editar</button>
+                ${isAdmin() ? `<button onclick="editRecord('${record.id}')"><i class="ph ph-pencil-simple"></i> Editar</button><button onclick="deleteHistoryRecord('${record.id}')" aria-label="Eliminar registro"><i class="ph ph-trash"></i></button>` : ''}
                 <button onclick="finishRecord('${record.id}')"><i class="ph ph-check-circle"></i> Finalizar</button>
             </div>
         `;
@@ -1836,7 +2018,7 @@ function renderActiveKids() {
                 ${displayTime}
             </div>
             <div class="kid-actions ${appState.selectionMode && isTimeUp ? 'selection-actions' : ''}">
-                <button onclick="editRecord('${record.id}')"><i class="ph ph-pencil-simple"></i> Editar</button>
+                ${isAdmin() ? `<button onclick="editRecord('${record.id}')"><i class="ph ph-pencil-simple"></i> Editar</button><button onclick="deleteHistoryRecord('${record.id}')" aria-label="Eliminar registro"><i class="ph ph-trash"></i></button>` : ''}
                 <button onclick="${isTimeUp ? 'acceptExpiredRecord' : 'finishRecord'}('${record.id}')">
                     <i class="ph ${isTimeUp ? 'ph-bell-simple-slash' : 'ph-check-circle'}"></i>
                     ${isTimeUp ? 'Aceptar y finalizar' : 'Finalizar'}
@@ -1988,8 +2170,9 @@ async function processFinishQueue() {
 
 function startGlobalTimer() {
     setInterval(() => {
+        if (!appState.currentUser) return;
         const now = Date.now();
-        const activeRecords = getCurrentSectionRecords().filter(r => r.isActive);
+        const activeRecords = appState.records.filter(r => r.isActive);
         const newlyExpired = [];
         
         activeRecords.forEach(record => {
@@ -1997,8 +2180,13 @@ function startGlobalTimer() {
             const timerEl = document.getElementById(`timer-${record.id}`);
             const cardEl = document.getElementById(`card-${record.id}`);
 
-            if (remainingMs <= 0 && !appState.alertedIds.has(record.id)) {
-                appState.alertedIds.add(record.id);
+            const alertKey = `${record.id}:${record.endTime}`;
+            if (remainingMs > 0 && remainingMs <= 120000 && !appState.soonAlerted.has(alertKey)) {
+                appState.soonAlerted.add(alertKey);
+                sendBrowserNotification('El tiempo está por terminar', `${record.kidName} · ${record.sectionName || getSectionName(record.sectionId)} · Quedan menos de 2 minutos.`, `soon-${alertKey}`);
+            }
+            if (remainingMs <= 0 && !appState.alertedIds.has(alertKey)) {
+                appState.alertedIds.add(alertKey);
                 newlyExpired.push(record.id);
             }
             
@@ -2036,6 +2224,7 @@ function startGlobalTimer() {
 }
 
 window.editRecord = function(id) {
+    if (!guardAdminAction()) return;
     const record = appState.records.find(r => r.id === id);
     if (!record) return;
     
@@ -2044,6 +2233,18 @@ window.editRecord = function(id) {
     document.getElementById('edit-parent-name').value = record.parentName;
     document.getElementById('edit-parent-phone').value = record.parentPhone;
     document.getElementById('edit-extra-time').value = "0";
+    document.getElementById('edit-duration').value = record.durationMinutes;
+    document.getElementById('edit-price').value = record.price;
+    const startDate = new Date(record.startTime);
+    document.getElementById('edit-start-time').value = new Date(startDate.getTime() - startDate.getTimezoneOffset() * 60000).toISOString().slice(0, 23);
+    editKidForm.dataset.recordVersion = String(record.updatedAt || 0);
+    document.getElementById('edit-is-active').checked = record.isActive;
+    const sections = appState.sections.filter(s => s.active || s.id === getRecordSectionId(record));
+    if (!sections.some(s => s.id === getRecordSectionId(record))) sections.push({ id: getRecordSectionId(record), name: `${record.sectionName || 'Juego'} (eliminado)` });
+    document.getElementById('edit-record-section').innerHTML = sections.map(s => `<option value="${escapeHTML(s.id)}" ${s.id === getRecordSectionId(record) ? 'selected' : ''}>${escapeHTML(s.name)}</option>`).join('');
+    const services = appState.services.filter(s => s.active || s.id === record.serviceId);
+    if (!services.some(s => s.id === record.serviceId)) services.push({ id: record.serviceId || '', name: record.serviceName || 'Tarifa original' });
+    document.getElementById('edit-record-service').innerHTML = services.map(s => `<option value="${escapeHTML(s.id)}" ${s.id === (record.serviceId || '') ? 'selected' : ''}>${escapeHTML(s.name)}</option>`).join('');
     
     editModal.style.display = 'flex';
 };
@@ -2064,17 +2265,20 @@ window.acceptExpiredRecord = function(id) {
 
 // Admin Dashboard
 function setupAdminFilters() {
+    let searchTimer;
     filterBtns.forEach(btn => {
         btn.addEventListener('click', () => {
             filterBtns.forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
+            resetHistorySelection();
             updateAdminDashboard(btn.getAttribute('data-filter'));
         });
     });
 
     searchInput.addEventListener('input', () => {
-        const activeFilter = document.querySelector('.filter-btn.active').getAttribute('data-filter');
-        updateAdminDashboard(activeFilter);
+        resetHistorySelection();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => updateAdminDashboard(getCurrentHistoryFilterType()), 100);
     });
 
     if (exportHistoryPdfBtn) exportHistoryPdfBtn.addEventListener('click', exportHistoryPdf);
@@ -2102,9 +2306,10 @@ function getFilteredHistoryRecords(filterType = getCurrentHistoryFilterType()) {
     const todayMs = now.getTime();
     const dayMs = 24 * 60 * 60 * 1000;
     
-    const searchTerm = searchInput.value;
+    const searchTerm = searchInput.value.trim();
     
-    return getCurrentSectionRecords().filter(r => {
+    const source = document.getElementById('history-scope')?.value === 'all' ? appState.records : getCurrentSectionRecords();
+    return source.filter(r => {
         // Date Filtering
         let inDateRange = true;
         const recordDate = new Date(r.startTime);
@@ -2132,6 +2337,8 @@ function getFilteredHistoryRecords(filterType = getCurrentHistoryFilterType()) {
                 break;
         }
 
+        if (!inDateRange) return false;
+        if (!searchTerm) return true;
         // Search Filtering
         const inSearch = matchesSmartSearch(searchTerm, [
             r.id,
@@ -2143,7 +2350,7 @@ function getFilteredHistoryRecords(filterType = getCurrentHistoryFilterType()) {
             r.price,
             formatCurrency(r.price),
             r.isActive ? 'activo en piscina' : 'finalizado historial',
-            new Date(r.startTime).toLocaleString('es-CO')
+            historySearchDateFormatter.format(new Date(r.startTime))
         ]);
 
         return inDateRange && inSearch;
@@ -2152,6 +2359,16 @@ function getFilteredHistoryRecords(filterType = getCurrentHistoryFilterType()) {
 
 function updateAdminDashboard(filterType) {
     let filteredRecords = getFilteredHistoryRecords(filterType);
+    const matchingIds = new Set(filteredRecords.map(r => r.id));
+    appState.historySelection = new Set([...appState.historySelection].filter(id => matchingIds.has(id)));
+    renderHistoryBulkControls(filteredRecords);
+    const totalPages = Math.max(1, Math.ceil(filteredRecords.length / appState.historyPageSize));
+    appState.historyPage = Math.min(appState.historyPage, totalPages);
+    const pageStart = (appState.historyPage - 1) * appState.historyPageSize;
+    const pagination = document.getElementById('history-pagination');
+    if (pagination) {
+        pagination.innerHTML = `<button type="button" class="btn btn-secondary" onclick="changeHistoryPage(-1)" ${appState.historyPage <= 1 ? 'disabled' : ''} aria-label="Página anterior"><i class="ph ph-caret-left"></i></button><span>${filteredRecords.length ? pageStart + 1 : 0}–${Math.min(pageStart + appState.historyPageSize, filteredRecords.length)} de ${filteredRecords.length}</span><button type="button" class="btn btn-secondary" onclick="changeHistoryPage(1)" ${appState.historyPage >= totalPages ? 'disabled' : ''} aria-label="Página siguiente"><i class="ph ph-caret-right"></i></button>`;
+    }
 
     if (exportHistoryPdfBtn) exportHistoryPdfBtn.disabled = filteredRecords.length === 0;
     if (exportHistoryExcelBtn) exportHistoryExcelBtn.disabled = filteredRecords.length === 0;
@@ -2173,16 +2390,18 @@ function updateAdminDashboard(filterType) {
     }
 
     historyListEl.innerHTML = '';
-    filteredRecords.forEach(r => {
+    const fragment = document.createDocumentFragment();
+    filteredRecords.slice(pageStart, pageStart + appState.historyPageSize).forEach(r => {
         const dateObj = new Date(r.startTime);
         const dateStr = dateObj.toLocaleDateString('es-CO', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
         
         const item = document.createElement('div');
         item.className = 'history-item';
         item.innerHTML = `
+            ${isAdmin() ? `<input class="history-checkbox" type="checkbox" data-record-id="${escapeHTML(r.id)}" aria-label="Seleccionar a ${escapeHTML(r.kidName)}" ${appState.historySelection.has(r.id) ? 'checked' : ''}>` : ''}
             <div class="history-info">
                 <h4>${escapeHTML(r.kidName)} (${escapeHTML(r.serviceName || `${r.durationMinutes} min`)})</h4>
-                <p>${escapeHTML(r.parentName)} - ${escapeHTML(r.parentPhone)} • ${dateStr}</p>
+                <p>${escapeHTML(r.parentName)} - ${escapeHTML(r.parentPhone)} • ${dateStr}</p><small>${escapeHTML(r.sectionName || getSectionName(r.sectionId))}</small>
             </div>
             <div class="history-price">
                 ${formatCurrency(r.price)}
@@ -2190,13 +2409,14 @@ function updateAdminDashboard(filterType) {
                 <button class="history-print-btn" onclick="printReceipt('${r.id}')" aria-label="Imprimir factura">
                     <i class="ph ph-printer"></i>
                 </button>
-                <button class="history-delete-btn" onclick="deleteHistoryRecord('${r.id}')">
+                ${isAdmin() ? `<button class="history-print-btn" onclick="editRecord('${r.id}')" aria-label="Editar registro"><i class="ph ph-pencil-simple"></i></button><button class="history-delete-btn" onclick="deleteHistoryRecord('${r.id}')" aria-label="Eliminar registro">
                     <i class="ph ph-trash"></i>
-                </button>
+                </button>` : ''}
             </div>
         `;
-        historyListEl.appendChild(item);
+        fragment.appendChild(item);
     });
+    historyListEl.appendChild(fragment);
 }
 
 window.deleteHistoryRecord = async function(id) {
@@ -2708,4 +2928,266 @@ function answerSystemQuestion(question) {
 }
 
 // Boot up
+function animateContent(element) {
+    if (!element || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    element.getAnimations().forEach(animation => animation.cancel());
+    element.animate([{ opacity: 0, transform: 'translateY(12px) scale(.99)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 280, easing: 'cubic-bezier(.2,.8,.2,1)' });
+}
+
+function setupAdminWorkspace() {
+    const dashboard = document.querySelector('.admin-dashboard');
+    const stats = dashboard.querySelector('.stats-container');
+    const history = dashboard.querySelector('.history-section');
+    const security = dashboard.querySelector('.security-stack');
+    const games = dashboard.querySelector('.section-admin-block');
+    const nav = document.createElement('div');
+    nav.className = 'admin-workspace-nav';
+    nav.innerHTML = `<div class="workspace-title"><span class="section-kicker">CENTRO DE CONTROL</span><span id="live-sync-status" class="live-sync-status" role="status">Conectando…</span></div><div class="admin-tabs" role="tablist" aria-label="Paneles de administración">${[
+        ['history', 'ph-chart-bar', 'Historial'], ['brand', 'ph-shield-check', 'Marca y seguridad'], ['tariffs', 'ph-coins', 'Tarifas'], ['games', 'ph-game-controller', 'Juegos'], ['users', 'ph-users', 'Usuarios']
+    ].map(([id, icon, label]) => `<button type="button" role="tab" id="admin-tab-${id}" aria-controls="admin-pane-${id}" data-admin-panel="${id}" ${id !== 'history' ? 'data-manager-only' : ''}><i class="ph ${icon}"></i><span>${label}</span></button>`).join('')}</div>`;
+    dashboard.before(nav);
+    const nodes = { history: [stats, history], brand: [settingsForm, security], tariffs: [serviceForm, servicesList], games: [games], users: [userForm, usersList] };
+    const headings = { brand: ['Marca y seguridad', 'Tu negocio, con el control de Walter.'], tariffs: ['Tarifas', 'Ajusta tiempos y valores desde un solo lugar.'], games: ['Tus juegos', 'Edita, cambia la clave o elimina un juego. El historial se conserva.'], users: ['Gestionar usuarios', 'Controla quién puede operar el negocio.'] };
+    const panes = Object.entries(nodes).map(([id, children]) => {
+        const pane = document.createElement('section');
+        pane.id = `admin-pane-${id}`;
+        pane.className = `admin-pane ${id === 'history' ? 'history-pane' : 'configuration-pane'}`;
+        pane.setAttribute('role', 'tabpanel');
+        pane.setAttribute('aria-labelledby', `admin-tab-${id}`);
+        if (headings[id]) {
+            const heading = document.createElement('div');
+            heading.className = 'pane-heading';
+            heading.innerHTML = `<h2>${headings[id][0]}</h2><p>${headings[id][1]}</p>`;
+            pane.append(heading);
+        }
+        children.forEach(child => pane.append(child));
+        return pane;
+    });
+    dashboard.replaceChildren(...panes);
+    dashboard.classList.add('admin-workspace');
+    nav.querySelectorAll('[data-admin-panel]').forEach(button => {
+        button.addEventListener('click', () => showAdminPanel(button.dataset.adminPanel));
+        button.addEventListener('keydown', event => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const tabs = [...nav.querySelectorAll('[data-admin-panel]')].filter(t => isAdmin() || t.dataset.adminPanel === 'history');
+            const index = tabs.indexOf(button);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+            tabs[next].click();
+            tabs[next].focus();
+        });
+    });
+    const controls = document.createElement('div');
+    controls.className = 'history-management';
+    controls.innerHTML = `<label class="history-scope-label">Ver registros de<select id="history-scope"><option value="current">Juego actual</option><option value="all">Todos los juegos (incluye eliminados)</option></select></label><div class="history-bulk-toolbar" data-manager-only><label class="check-label"><input id="history-select-all" type="checkbox"> Seleccionar todos los resultados</label><span id="history-selected-count" role="status">0 seleccionados</span><button id="history-clear-selection" type="button" class="btn btn-secondary">Limpiar selección</button><button id="history-delete-selected" type="button" class="btn btn-danger" disabled><i class="ph ph-trash"></i> Eliminar seleccionados</button></div>`;
+    historyListEl.before(controls);
+    const pagination = document.createElement('div');
+    pagination.id = 'history-pagination';
+    pagination.className = 'history-pagination';
+    historyListEl.after(pagination);
+    document.getElementById('history-scope').addEventListener('change', () => { resetHistorySelection(); updateAdminDashboard(getCurrentHistoryFilterType()); });
+    document.getElementById('history-select-all').addEventListener('change', event => {
+        if (!guardAdminAction()) return;
+        appState.historySelection = new Set(event.target.checked ? getFilteredHistoryRecords().map(r => r.id) : []);
+        updateAdminDashboard(getCurrentHistoryFilterType());
+    });
+    document.getElementById('history-clear-selection').addEventListener('click', () => { resetHistorySelection(); updateAdminDashboard(getCurrentHistoryFilterType()); });
+    document.getElementById('history-delete-selected').addEventListener('click', deleteSelectedHistory);
+    historyListEl.addEventListener('change', event => {
+        const id = event.target.dataset.recordId;
+        if (!id || !isAdmin()) return;
+        if (event.target.checked) appState.historySelection.add(id); else appState.historySelection.delete(id);
+        renderHistoryBulkControls(getFilteredHistoryRecords());
+    });
+    showAdminPanel('history');
+}
+
+function showAdminPanel(id) {
+    if (id !== 'history' && !isAdmin()) return;
+    const pane = document.getElementById(`admin-pane-${id}`);
+    if (!pane) return;
+    const changed = appState.adminPanel !== id;
+    appState.adminPanel = id;
+    document.querySelectorAll('.admin-pane').forEach(element => {
+        const active = element === pane;
+        element.hidden = !active;
+        element.classList.toggle('active', active);
+    });
+    document.querySelectorAll('[data-admin-panel]').forEach(button => {
+        const active = button.dataset.adminPanel === id;
+        button.setAttribute('aria-selected', String(active));
+        button.tabIndex = active ? 0 : -1;
+    });
+    if (changed) animateContent(pane);
+}
+
+function resetHistorySelection() {
+    appState.historyPage = 1;
+    appState.historySelection.clear();
+}
+
+function renderHistoryBulkControls(records) {
+    const count = appState.historySelection.size;
+    const all = document.getElementById('history-select-all');
+    if (!all) return;
+    all.checked = records.length > 0 && count === records.length;
+    all.indeterminate = count > 0 && count < records.length;
+    all.disabled = !records.length || appState.deletingRecords;
+    document.getElementById('history-selected-count').textContent = `${count} de ${records.length} seleccionados`;
+    const button = document.getElementById('history-delete-selected');
+    button.disabled = !count || appState.deletingRecords;
+    button.textContent = appState.deletingRecords ? 'Eliminando…' : `Eliminar seleccionados${count ? ` (${count})` : ''}`;
+}
+
+window.changeHistoryPage = function(direction) {
+    appState.historyPage = Math.max(1, appState.historyPage + direction);
+    updateAdminDashboard(getCurrentHistoryFilterType());
+    historyListEl.scrollTop = 0;
+};
+
+async function deleteSelectedHistory() {
+    if (!guardAdminAction() || appState.deletingRecords) return;
+    const ids = [...appState.historySelection];
+    if (!ids.length) return;
+    const selected = new Set(ids);
+    const active = appState.records.filter(r => selected.has(r.id) && r.isActive).length;
+    const scope = document.getElementById('history-scope').value === 'all' ? 'todos los juegos' : getSectionName();
+    const confirmed = await showSystemModal({ title: `Eliminar ${ids.length} registros`, message: `Ámbito: ${scope}. Filtro: ${getHistoryFilterLabel(getCurrentHistoryFilterType())}. Se eliminarán ${ids.length} registros, incluidos ${active} tiempos activos, y cambiarán los ingresos del historial. Los nuevos ingresos que lleguen después de esta selección se conservarán. No se puede deshacer. Escribe ELIMINAR para continuar.`, confirmText: 'Eliminar definitivamente', cancelText: 'Cancelar', danger: true, type: 'danger', requiredText: 'ELIMINAR' });
+    if (!confirmed || !isAdmin()) return;
+    appState.deletingRecords = true;
+    renderHistoryBulkControls(getFilteredHistoryRecords());
+    const deleted = new Set();
+    try {
+        for (let offset = 0; offset < ids.length; offset += 10000) {
+            const batch = ids.slice(offset, offset + 10000);
+            if (isRemoteMode()) {
+                const result = await apiRequest('deleteRecordsBatch', { ids: batch, confirmation: 'ELIMINAR' });
+                [...result.deleted, ...result.missing].forEach(id => deleted.add(id));
+            } else batch.forEach(id => deleted.add(id));
+            appState.records = appState.records.filter(r => !deleted.has(r.id));
+            appState.finishQueue = appState.finishQueue.filter(r => !deleted.has(r.id));
+            appState.historySelection = new Set(ids.filter(id => !deleted.has(id)));
+            saveState();
+            persistFinishQueue();
+            renderActiveKids();
+            updateAdminDashboard(getCurrentHistoryFilterType());
+        }
+        showToast(`${deleted.size} registros eliminados`);
+    } catch (error) {
+        showAlert(`${error.message}${deleted.size ? ` Ya se eliminaron ${deleted.size} registros; los restantes siguen seleccionados.` : ''}`, 'No se completó el borrado', 'danger');
+    } finally {
+        appState.deletingRecords = false;
+        renderHistoryBulkControls(getFilteredHistoryRecords());
+        scheduleLiveSync(100);
+    }
+}
+
+function showToast(message) {
+    let toast = document.getElementById('app-toast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'app-toast';
+        toast.className = 'app-toast';
+        toast.setAttribute('role', 'status');
+        document.body.append(toast);
+    }
+    toast.textContent = message;
+    toast.hidden = false;
+    clearTimeout(showToast.timer);
+    showToast.timer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
+
+function clearAuthenticatedState() {
+    appState.token = '';
+    appState.currentUser = null;
+    appState.records = [];
+    appState.users = [];
+    appState.finishQueue = [];
+    appState.recoveredPasswords = {};
+    appState.alertedIds.clear();
+    appState.soonAlerted.clear();
+    appState.historySelection.clear();
+    stateRevision = '';
+    pushReady = false;
+    clearTimeout(liveSyncTimer);
+    clearTimeout(appState.syncRetryTimer);
+    ['piscinaToken', 'piscinaRecords', APP_CACHE_KEY, 'piscinaFinishQueue'].forEach(key => localStorage.removeItem(key));
+    sessionStorage.clear();
+    setAuthenticated(false);
+    editModal.style.display = 'none';
+    regFormContainer.style.display = 'none';
+    passwordModal.style.display = 'none';
+    updateLiveSyncStatus('Sesión cerrada', 'offline');
+}
+
+function updateLiveSyncStatus(label, state = 'ready') {
+    const status = document.getElementById('live-sync-status');
+    if (status) { status.textContent = label; status.dataset.state = state; }
+}
+
+function scheduleLiveSync(delay = 4000) {
+    clearTimeout(liveSyncTimer);
+    if (!isRemoteMode() || !appState.token) return;
+    liveSyncTimer = setTimeout(syncLiveState, delay);
+}
+
+async function syncLiveState() {
+    if (liveSyncRunning || !appState.token) return;
+    if (!navigator.onLine) { updateLiveSyncStatus('Sin conexión', 'offline'); scheduleLiveSync(15000); return; }
+    if (pendingMutations || appState.syncingFinishes || appState.deletingRecords) { scheduleLiveSync(1000); return; }
+    liveSyncRunning = true;
+    const epoch = mutationEpoch;
+    const token = appState.token;
+    try {
+        let result;
+        try { result = await apiRequest(legacySync ? 'bootstrap' : 'sync', { revision: stateRevision }); }
+        catch (error) {
+            if (!/no soportada/i.test(error.message)) throw error;
+            legacySync = true;
+            result = await apiRequest('bootstrap');
+        }
+        if (epoch !== mutationEpoch || pendingMutations || token !== appState.token) return;
+        liveSyncFailures = 0;
+        if (result.unchanged) {
+            appState.currentUser = result.user;
+            applyRoleVisibility();
+        } else {
+            applyRemoteState(result);
+            renderActiveKids();
+            updateAdminDashboard(getCurrentHistoryFilterType());
+            const editId = document.getElementById('edit-id').value;
+            if (editModal.style.display !== 'none' && !appState.records.some(r => r.id === editId)) {
+                editModal.style.display = 'none';
+                showToast('Este registro fue eliminado en otro dispositivo.');
+            }
+        }
+        updateLiveSyncStatus(legacySync ? 'En línea · actualización del servidor pendiente' : 'Sincronizado · en línea');
+    } catch (error) {
+        liveSyncFailures++;
+        updateLiveSyncStatus('Reconectando…', 'offline');
+    } finally {
+        liveSyncRunning = false;
+        const baseDelay = document.visibilityState === 'hidden' ? 20000 : legacySync ? 10000 : 4000;
+        scheduleLiveSync(Math.min(60000, baseDelay * Math.pow(2, Math.min(liveSyncFailures, 4))));
+    }
+}
+
+function setupLiveSync() {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', () => scheduleLiveSync(100));
+    if ('BroadcastChannel' in window) {
+        liveChannel = new BroadcastChannel('piscina-live');
+        liveChannel.onmessage = () => scheduleLiveSync(100);
+    }
+    window.addEventListener('online', () => { scheduleLiveSync(100); processFinishQueue(); });
+    window.addEventListener('offline', () => updateLiveSyncStatus('Sin conexión', 'offline'));
+    window.addEventListener('focus', () => scheduleLiveSync(100));
+    window.addEventListener('storage', event => {
+        if (event.key === 'piscinaToken' && event.newValue !== appState.token) clearAuthenticatedState();
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') scheduleLiveSync(100);
+    });
+    scheduleLiveSync(100);
+}
+
 document.addEventListener('DOMContentLoaded', init);
