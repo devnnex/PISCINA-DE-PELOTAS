@@ -105,7 +105,7 @@ test('desktop and mobile panels replace content at the same position, keep edits
 test('select all spans every history page; typed confirmation protects deletion and concurrent arrivals survive', async () => {
   const h = fixture(); const { page, context, errors } = await device(h);
   await page.locator('#history-select-all').check();
-  assert.match(await page.locator('#history-selected-count').textContent(), /^125 de 125/);
+  assert.match(await page.locator('#history-selected-count').textContent(), /^125 seleccionados/);
   await page.locator('#history-delete-selected').click();
   const confirm = page.locator('#system-modal-actions .btn-danger');
   assert.equal(await confirm.isDisabled(), true);
@@ -212,4 +212,79 @@ test('activating alerts subscribes the device to the integrated server and shows
   assert.equal(h.context.getActivePushSubscriptions_().length, 0);
   assert.deepEqual(errors, []);
   await context.close();
+});
+
+test('user cards are symmetric and their centered dialogs show details and save edits', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h);
+  await page.locator('#admin-tab-users').click();
+  const cards = await page.locator('.user-profile-card').all();
+  assert.equal(cards.length, 2);
+  const boxes = await Promise.all(cards.map(card => card.boundingBox()));
+  assert.equal(boxes[0].width, boxes[1].width);
+  await cards[1].getByRole('button', { name: 'Ver información' }).click();
+  const dialog = page.locator('#user-dialog');
+  await dialog.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished.catch(() => {}))));
+  const box = await dialog.boundingBox();
+  assert.ok(Math.abs(box.x + box.width / 2 - 720) < 2);
+  assert.ok(Math.abs(box.y + box.height / 2 - 500) < 2, JSON.stringify(box));
+  assert.equal(await dialog.locator('.user-detail-grid > div').count(), 4);
+  await dialog.getByRole('button', { name: 'Editar información' }).click();
+  await page.locator('#user-email').fill('nuevo@example.com');
+  await page.locator('#user-form [type="submit"]').click();
+  await page.waitForFunction(() => !document.getElementById('user-dialog').open);
+  assert.equal(h.call('bootstrap').users.some(u => u.email === 'nuevo@example.com'), true);
+  await page.locator('#new-user-btn').click();
+  await page.locator('#user-email').fill('equipo@example.com');
+  await page.locator('#user-password').fill('clave1234');
+  await page.locator('#user-form [type="submit"]').click();
+  await page.waitForFunction(() => !document.getElementById('user-dialog').open);
+  assert.equal(h.call('bootstrap').users.some(u => u.email === 'equipo@example.com'), true);
+  await page.screenshot({ path: path.join(root, 'test-results', 'users-premium-desktop.png'), fullPage: true });
+  await page.locator('.user-profile-card').first().getByRole('button', { name: 'Ver información' }).click();
+  await dialog.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished.catch(() => {}))));
+  await page.screenshot({ path: path.join(root, 'test-results', 'user-dialog-premium.png') });
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('record editor distributes fields in two columns on desktop and tablet and one on mobile', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h);
+  await page.locator('.history-print-btn[aria-label="Editar registro"]').first().click();
+  for (const width of [1440, 820, 390]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const name = await page.locator('#edit-kid-name').boundingBox();
+    const parent = await page.locator('#edit-parent-name').boundingBox();
+    if (width >= 700) { assert.equal(name.y, parent.y); assert.ok(parent.x > name.x); }
+    else { assert.equal(name.x, parent.x); assert.ok(parent.y > name.y); }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    if (width === 1440) await page.screenshot({ path: path.join(root, 'test-results', 'record-editor-desktop.png') });
+  }
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('granted notification permission restores automatically after reload without another permission request', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h, { notifications: 'push' });
+  await context.addInitScript(() => {
+    Notification.permission = 'granted';
+    Notification.requestPermission = async () => { throw new Error('Permission should not be requested again'); };
+  });
+  await page.evaluate(() => localStorage.removeItem(NOTIFICATION_PREF_KEY));
+  await page.reload();
+  await page.waitForFunction(() => backgroundNotificationsReady && pushReady);
+  assert.equal(await page.evaluate(() => localStorage.getItem(NOTIFICATION_PREF_KEY)), 'true');
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('a published update waits for drafts then reloads automatically and restores the current panel', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h);
+  await page.locator('#admin-tab-tariffs').click();
+  await page.locator('#service-name').fill('Tarifa en edición');
+  await context.route('**/version.json', route => route.fulfill({ contentType: 'application/json', body: '{"version":"test-new-release"}' }));
+  await page.evaluate(async () => { lastAppInteraction = 0; await checkAppVersion(); });
+  assert.equal(await page.locator('#service-name').inputValue(), 'Tarifa en edición');
+  assert.equal(await page.evaluate(() => appUpdateVersion), 'test-new-release');
+  await page.evaluate(() => { resetServiceForm(); lastAppInteraction = 0; });
+  await Promise.all([page.waitForEvent('framenavigated'), page.evaluate(() => applyPendingAppUpdate()).catch(() => {})]);
+  await page.waitForFunction(() => document.body.classList.contains('is-authenticated') && appState.adminPanel === 'tariffs');
+  assert.equal(await page.locator('#admin-pane-tariffs').isVisible(), true);
+  assert.deepEqual(errors, []); await context.close();
 });

@@ -24,6 +24,14 @@ El push a `main` publica la web en Pages, pero **no actualiza Google Apps Script
 
 No se borran datos de producción automáticamente al instalar esta versión. Walter decide qué juegos y registros eliminar desde la interfaz.
 
+## Actualizaciones de la web
+
+Cada push a `main` ejecuta las pruebas y publica únicamente los archivos de la web en GitHub Pages. El proceso genera automáticamente una versión a partir del contenido de los archivos; no hay que cambiar un número de versión manualmente. El backend de Apps Script se publica por separado cuando se modifica `code.gs`.
+
+Las sesiones que ya incorporan este mecanismo consultan la versión cada minuto y al volver a la ventana. Si hay cambios, la app se actualiza automáticamente cuando no hay formularios pendientes, modales abiertos ni operaciones en curso. Conserva la sesión, el panel, los filtros, las búsquedas y la selección. Una sesión con código anterior a este mecanismo necesita cargar esta versión una primera vez; una página antigua no puede ejecutar lógica que todavía no ha recibido.
+
+Para preparar los archivos localmente: `npm run build:site`. El resultado está en `dist/`, excluido de Git. Las claves y el código del servidor no se incluyen en ese paquete público.
+
 ## Notificaciones
 
 Las notificaciones de vencimiento con la app cerrada están integradas en `code.gs`. No requieren contratar un servidor ni configurar un relay ni copiar claves manualmente.
@@ -31,6 +39,8 @@ Las notificaciones de vencimiento con la app cerrada están integradas en `code.
 Después de publicar este archivo y entrar al sistema, el backend genera sus claves privadas en las propiedades de Google Apps Script y crea automáticamente un único disparador cada minuto. El disparador envía Web Push cifrado directamente a los dispositivos suscritos. El archivo incluye la criptografía necesaria; hay que copiarlo **completo**, incluido su bloque final generado. No se descarga ni se ejecuta código externo durante el envío.
 
 Cada dispositivo debe pulsar **Alertas** y aceptar el permiso del navegador. Verá **Alertas completas** cuando su suscripción y el disparador estén activos. Si Google todavía no ha concedido permiso para crear disparadores, el sistema muestra **Alertas con app abierta** y explica el permiso pendiente. En ese caso, el propietario solo debe ejecutar `activarNotificaciones` desde el editor de Apps Script y aceptar la autorización de Google una vez. No debe introducir claves ni URLs. Esa función también sirve para reparar un disparador eliminado; no duplica el existente.
+
+Una autorización ya concedida se reconoce y restaura sin volver a solicitarla, incluso si se perdió la preferencia local de la app. Una desactivación explícita se respeta. Los permisos pertenecen a cada navegador, perfil o instalación de la PWA: otro dispositivo debe autorizarse una primera vez; no se pueden conceder esos permisos desde otra cuenta o equipo.
 
 Con la app abierta hay avisos al quedar menos de dos minutos y al vencer tiempos de cualquier juego. Con la app cerrada, los avisos de vencimiento dependen del disparador de un minuto, la red, los permisos y las restricciones del dispositivo; no se garantiza entrega exacta al segundo. En iPhone/iPad puede ser necesario instalar la web en la pantalla de inicio y habilitar sus notificaciones. [Disparadores de Google](https://developers.google.com/apps-script/guides/triggers/installable), [Web Push en iOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
 

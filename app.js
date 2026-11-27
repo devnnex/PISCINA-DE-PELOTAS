@@ -1,6 +1,7 @@
 const API_URL = 'https://script.google.com/macros/s/AKfycbw7_opzWDYDFePHCTpjC9UMohlqR5UGPKqBf1UdaWyOsUprHUOfMJTfyByKW-L05ckcXQ/exec';
 const APP_CACHE_KEY = 'piscinaAppCacheV2';
 const NOTIFICATION_PREF_KEY = 'piscinaNotificationsEnabled';
+const APP_VERSION = '__PISCINA_APP_VERSION__';
 const API_TIMEOUT_MS = 18000;
 const DEFAULT_APP_NAME = 'PISCINA DE PELOTAS';
 const DEFAULT_SECTION_ID = 'game_pool';
@@ -23,6 +24,7 @@ let liveSyncFailures = 0;
 let liveChannel;
 let pushReady = false;
 let backgroundNotificationsReady = false;
+let restoringPushSubscription;
 let legacySync = false;
 const READ_ACTIONS = new Set(['health', 'bootstrap', 'sync', 'getPushConfig', 'verifySectionPassword', 'listUsers']);
 const USE_LOCAL_RECORD_CACHE = !API_URL.trim();
@@ -49,7 +51,7 @@ let appState = {
     finishQueue: JSON.parse(localStorage.getItem('piscinaFinishQueue') || '[]'),
     syncingFinishes: false,
     syncRetryTimer: null,
-    notificationsEnabled: localStorage.getItem(NOTIFICATION_PREF_KEY) === 'true',
+    notificationsEnabled: localStorage.getItem(NOTIFICATION_PREF_KEY) === 'true' || (localStorage.getItem(NOTIFICATION_PREF_KEY) !== 'false' && 'Notification' in window && Notification.permission === 'granted'),
     wakeLock: null,
     recoveredPasswords: {}
 };
@@ -332,12 +334,14 @@ async function init() {
     setupBatchSelection();
     setupAssistant();
     setupLiveSync();
+    setupAppUpdates();
     startGlobalTimer();
     await bootstrapApp();
     await ensureUnlockedActiveSection();
     renderActiveKids();
     updateAdminDashboard('today');
     processFinishQueue();
+    restoreAppUpdateView();
 }
 
 // Format Currency
@@ -701,12 +705,31 @@ async function requestNotificationAccess() {
 }
 
 function setupNotifications() {
+    const restorePermission = () => {
+        if (getNotificationPermission() === 'granted' && localStorage.getItem(NOTIFICATION_PREF_KEY) !== 'false') {
+            appState.notificationsEnabled = true;
+            localStorage.setItem(NOTIFICATION_PREF_KEY, 'true');
+            restorePushSubscription();
+        }
+        updateNotificationButton();
+    };
+    if (appState.notificationsEnabled) localStorage.setItem(NOTIFICATION_PREF_KEY, 'true');
     updateNotificationButton();
     if (notificationToggleBtn) notificationToggleBtn.addEventListener('click', requestNotificationAccess);
     if (appState.notificationsEnabled) requestWakeLock();
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && appState.notificationsEnabled) requestWakeLock();
+        if (document.visibilityState === 'visible') {
+            restorePermission();
+            if (appState.notificationsEnabled) requestWakeLock();
+        }
     });
+    window.addEventListener('storage', event => {
+        if (event.key !== NOTIFICATION_PREF_KEY) return;
+        appState.notificationsEnabled = event.newValue === 'true';
+        if (appState.notificationsEnabled) restorePushSubscription();
+        updateNotificationButton();
+    });
+    navigator.permissions?.query({ name: 'notifications' }).then(status => { status.onchange = restorePermission; }).catch(() => {});
 }
 
 async function sendBrowserNotification(title, body, tag = '') {
@@ -733,6 +756,13 @@ function notifyExpiredRecords(ids, forceLocal = false) {
 }
 
 async function restorePushSubscription() {
+    if (restoringPushSubscription) return restoringPushSubscription;
+    restoringPushSubscription = performPushRestore();
+    try { return await restoringPushSubscription; }
+    finally { restoringPushSubscription = null; }
+}
+
+async function performPushRestore() {
     if (!appState.token || !appState.notificationsEnabled || getNotificationPermission() !== 'granted') return;
     try {
         const config = await apiRequest('getPushConfig');
@@ -1004,6 +1034,7 @@ function setupAuth() {
             localStorage.setItem('piscinaToken', result.token);
             applyRemoteState(result);
             setAuthenticated(true);
+            loginForm.reset();
             await ensureUnlockedActiveSection();
             renderActiveKids();
             updateAdminDashboard('today');
@@ -1040,52 +1071,108 @@ function renderUsers() {
 
     sortedUsers.forEach(user => {
         const activityCount = Number(user.activityCount || 0);
-        const isLowActivity = user.role !== 'admin' && activityCount <= 1;
         const isPendingUser = String(user.id || '').startsWith('pending_');
-        const canDeleteUser = isAdmin() && !user.canManage && user.id !== appState.currentUser?.id && !isPendingUser;
-        const canRecoverPassword = canDeleteUser;
-        const recovered = appState.recoveredPasswords[user.id];
-        const passwordText = recovered?.revealed ? recovered.password : '********';
-        const passwordIcon = recovered?.revealed ? 'ph-eye-slash' : 'ph-eye';
-        const passwordTitle = recovered ? (recovered.revealed ? 'Ocultar clave' : 'Revelar clave') : 'Generar clave temporal';
-        const copyButton = recovered?.revealed ? `
-            <button class="password-copy-btn" onclick="copyRecoveredPassword('${user.id}')" aria-label="Copiar clave" title="Copiar clave">
-                <i class="ph ph-clipboard-text"></i>
-            </button>
-        ` : '';
-        const passwordRecovery = canRecoverPassword ? `
-            <div class="password-recovery">
-                <span>${escapeHTML(passwordText)}</span>
-                <button class="password-eye-btn" onclick="recoverUserPassword('${user.id}')" aria-label="${passwordTitle}" title="${passwordTitle}">
-                    <i class="ph ${passwordIcon}"></i>
-                </button>
-                ${copyButton}
-            </div>
-        ` : '';
-        const deleteButton = canDeleteUser ? `
-            <button class="user-delete-btn" onclick="deleteUser('${user.id}')" aria-label="Eliminar usuario" title="Eliminar usuario">
-                <i class="ph ph-trash"></i>
-            </button>
-        ` : '';
         const item = document.createElement('div');
-        item.className = `user-item ${isLowActivity ? 'low-activity' : ''}`;
+        item.className = `user-item user-profile-card ${user.canManage ? 'owner-card' : ''}`;
         item.innerHTML = `
-            <div>
+            <div class="user-avatar" aria-hidden="true">${escapeHTML(String(user.email || '?')[0].toUpperCase())}</div>
+            <div class="user-profile-identity">
                 <strong>${escapeHTML(user.email)}</strong>
-                <span>${escapeHTML(user.role)} &bull; ${user.active ? 'Activo' : 'Sin acceso'} &bull; ${activityCount} acciones</span>
-                ${isLowActivity ? '<em class="sad-badge">Poca actividad</em>' : ''}
-                ${passwordRecovery}
+                <div class="user-badges"><span class="user-role-badge">${user.canManage ? 'Propietario' : 'Operador'}</span><span class="user-status-badge ${user.active ? 'active' : ''}">${user.active ? 'Activo' : 'Sin acceso'}</span></div>
             </div>
-            <div class="user-actions">
-                ${isAdmin() && !isPendingUser ? `<button type="button" class="history-print-btn" onclick="editUser('${user.id}')" aria-label="Editar usuario"><i class="ph ph-pencil-simple"></i></button>` : ''}
-                <button class="btn ${user.active ? 'btn-secondary' : 'btn-primary'}" onclick="toggleUserAccess('${user.id}', ${!user.active})" ${user.canManage ? 'disabled' : ''}>
-                    ${user.active ? 'Quitar acceso' : 'Activar'}
-                </button>
-                ${deleteButton}
+            <div class="user-card-metrics"><div><span>Actividad</span><strong>${activityCount}<small> acciones</small></strong></div><div><span>Último acceso</span><strong>${formatUserActivity(user.lastLoginAt)}</strong></div></div>
+            <div class="user-card-actions">
+                <button type="button" class="user-detail-btn" onclick="viewUser('${user.id}')" ${isPendingUser ? 'disabled' : ''}>${isPendingUser ? 'Creando cuenta…' : 'Ver información'}<i class="ph ph-arrow-up-right"></i></button>
+                ${isAdmin() && !isPendingUser ? `<button type="button" class="user-action-icon" onclick="editUser('${user.id}')" aria-label="Editar usuario" title="Editar usuario"><i class="ph ph-pencil-simple"></i></button>` : ''}
             </div>
         `;
         usersList.appendChild(item);
     });
+    const dialog = document.getElementById('user-dialog');
+    if (dialog?.open && dialog.dataset.mode === 'details') renderUserDetails(dialog.dataset.userId);
+}
+
+function formatUserActivity(value) {
+    return Number(value) ? new Date(Number(value)).toLocaleDateString('es-CO', { day: '2-digit', month: 'short' }) : 'Sin ingresos';
+}
+
+function setupUserDialog() {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'user-dialog';
+    dialog.className = 'user-dialog';
+    dialog.setAttribute('aria-labelledby', 'user-modal-title');
+    dialog.innerHTML = `<div class="user-dialog-shell"><button type="button" class="user-dialog-close" aria-label="Cerrar información de usuario"><i class="ph ph-x"></i></button><div class="user-modal-heading"><div id="user-modal-avatar" class="user-avatar"></div><span class="section-kicker">GESTIÓN DE ACCESOS</span><h2 id="user-modal-title">Nuevo usuario</h2><p id="user-modal-subtitle">Un acceso para tu equipo.</p></div><div id="user-details"></div></div>`;
+    document.body.append(dialog);
+    dialog.querySelector('.user-dialog-shell').append(userForm);
+    const emailLabel = document.createElement('label');
+    emailLabel.htmlFor = 'user-email'; emailLabel.textContent = 'Correo de acceso';
+    document.getElementById('user-email').before(emailLabel);
+    const passwordLabel = document.createElement('label');
+    passwordLabel.id = 'user-password-label'; passwordLabel.htmlFor = 'user-password'; passwordLabel.textContent = 'Contraseña inicial';
+    document.getElementById('user-password').before(passwordLabel);
+    const error = document.createElement('p'); error.id = 'user-form-error'; error.className = 'user-form-error'; error.setAttribute('role', 'alert');
+    userForm.append(error);
+    dialog.querySelector('.user-dialog-close').addEventListener('click', closeUserDialog);
+    dialog.addEventListener('close', () => { if (!userForm.querySelector('[type="submit"]').disabled) resetUserForm(); });
+    dialog.addEventListener('click', event => { if (event.target === dialog) { const box = dialog.getBoundingClientRect(); if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeUserDialog(); } });
+    document.getElementById('new-user-btn').addEventListener('click', () => { resetUserForm(); openUserDialog('create'); });
+    document.getElementById('cancel-user-edit').addEventListener('click', closeUserDialog);
+    dialog.addEventListener('click', async event => {
+        const button = event.target.closest('[data-user-action]');
+        if (!button) return;
+        const id = dialog.dataset.userId;
+        const user = appState.users.find(u => u.id === id);
+        if (!user) return;
+        if (button.dataset.userAction === 'edit') { editUser(id); return; }
+        if (button.dataset.userAction === 'copy') {
+            try { await navigator.clipboard.writeText(appState.recoveredPasswords[id].password); showToast('Clave copiada'); }
+            catch { showToast('Selecciona la clave para copiarla.'); }
+            return;
+        }
+        closeUserDialog();
+        if (button.dataset.userAction === 'access') await toggleUserAccess(id, !user.active);
+        if (button.dataset.userAction === 'delete') await deleteUser(id);
+        if (button.dataset.userAction === 'recover') {
+            await recoverUserPassword(id);
+            if (appState.users.some(u => u.id === id)) viewUser(id);
+        }
+    });
+}
+
+function openUserDialog(mode, user) {
+    const dialog = document.getElementById('user-dialog');
+    dialog.dataset.mode = mode;
+    dialog.dataset.userId = user?.id || '';
+    document.getElementById('user-modal-avatar').textContent = user ? String(user.email || '?')[0].toUpperCase() : '+';
+    document.getElementById('user-modal-title').textContent = mode === 'create' ? 'Nuevo usuario' : mode === 'edit' ? 'Editar usuario' : 'Información del usuario';
+    document.getElementById('user-modal-subtitle').textContent = user?.email || 'Crea un acceso seguro para tu equipo.';
+    document.getElementById('user-details').hidden = mode !== 'details';
+    userForm.hidden = mode === 'details';
+    document.getElementById('user-password-label').hidden = mode !== 'create';
+    document.getElementById('user-form-error').textContent = '';
+    if (!dialog.open) dialog.showModal();
+    if (mode !== 'details') document.getElementById('user-email').focus();
+}
+
+function closeUserDialog() {
+    document.getElementById('user-dialog')?.close();
+}
+
+window.viewUser = function(id) {
+    if (!guardAdminAction()) return;
+    const user = appState.users.find(u => u.id === id);
+    if (!user) return;
+    openUserDialog('details', user);
+    renderUserDetails(id);
+};
+
+function renderUserDetails(id) {
+    const user = appState.users.find(u => u.id === id);
+    if (!user) { closeUserDialog(); return; }
+    const protectedAccount = user.canManage || user.id === appState.currentUser?.id;
+    const recovered = appState.recoveredPasswords[id];
+    const date = value => Number(value) ? new Date(Number(value)).toLocaleString('es-CO', { dateStyle: 'medium', timeStyle: 'short' }) : 'Sin actividad';
+    document.getElementById('user-details').innerHTML = `<div class="user-badges"><span class="user-role-badge">${user.canManage ? 'Propietario' : 'Operador'}</span><span class="user-status-badge ${user.active ? 'active' : ''}">${user.active ? 'Acceso activo' : 'Acceso suspendido'}</span></div><dl class="user-detail-grid"><div><dt>Actividad</dt><dd>${Number(user.activityCount || 0)} acciones</dd></div><div><dt>Cuenta creada</dt><dd>${escapeHTML(date(user.createdAt))}</dd></div><div><dt>Último ingreso</dt><dd>${escapeHTML(date(user.lastLoginAt))}</dd></div><div><dt>Última actividad</dt><dd>${escapeHTML(date(user.lastActivityAt))}</dd></div></dl>${recovered?.revealed ? `<div class="user-recovered-key"><span>Clave temporal</span><strong>${escapeHTML(recovered.password)}</strong><button type="button" data-user-action="copy" class="user-detail-btn"><i class="ph ph-copy"></i> Copiar clave</button></div>` : ''}<div class="user-detail-actions"><button type="button" data-user-action="edit" class="btn btn-primary"><i class="ph ph-pencil-simple"></i> Editar información</button>${!protectedAccount ? `<button type="button" data-user-action="access" class="btn btn-secondary">${user.active ? 'Suspender acceso' : 'Activar acceso'}</button><button type="button" data-user-action="recover" class="user-text-action"><i class="ph ph-key"></i> ${recovered?.revealed ? 'Ocultar clave temporal' : 'Recuperar contraseña'}</button><button type="button" data-user-action="delete" class="user-text-action danger"><i class="ph ph-trash"></i> Eliminar usuario</button>` : '<p class="user-account-note"><i class="ph ph-shield-check"></i> Cuenta principal protegida</p>'}</div>`;
 }
 function setAdminAccordion(section, forceOpen = false) {
     showAdminPanel(section === 'users' ? 'users' : 'brand');
@@ -1156,6 +1243,7 @@ function setupPasswordChangeModal() {
 }
 
 function setupUserAdmin() {
+    setupUserDialog();
     document.getElementById('cancel-user-edit').addEventListener('click', resetUserForm);
     usersToggle.addEventListener('click', () => {
         setAdminAccordion('users');
@@ -1178,15 +1266,15 @@ function setupUserAdmin() {
                 const result = await apiRequest('updateUser', { user: { id: editId, email } });
                 appState.users = appState.users.map(user => user.id === editId ? result.updatedUser : user);
                 if (appState.currentUser.id === editId) appState.currentUser = result.updatedUser;
-                renderUsers(); renderSessionUser(); saveAppCache(); resetUserForm();
+                renderUsers(); renderSessionUser(); saveAppCache(); closeUserDialog(); resetUserForm();
                 showToast('Usuario actualizado');
-            } catch (error) { showAlert(error.message, 'No se pudo actualizar', 'danger'); }
+            } catch (error) { document.getElementById('user-form-error').textContent = error.message; }
             finally { button.disabled = false; }
             return;
         }
         if (!email || !password) return;
         if (appState.users.some(user => String(user.email).toLowerCase() === email)) {
-            showAlert('Ese usuario ya existe.', 'Usuario existente', 'warning');
+            document.getElementById('user-form-error').textContent = 'Ese correo ya está registrado.';
             return;
         }
         const optimisticUser = {
@@ -1202,7 +1290,9 @@ function setupUserAdmin() {
         appState.users.push(optimisticUser);
         renderUsers();
         saveAppCache();
-        userForm.reset();
+        const submit = userForm.querySelector('[type="submit"]');
+        submit.disabled = true;
+        submit.textContent = 'Creando usuario…';
         try {
             const result = await apiRequest('createUser', {
                 user: {
@@ -1213,12 +1303,17 @@ function setupUserAdmin() {
             appState.users = appState.users.map(user => user.id === optimisticUser.id ? result.user : user);
             renderUsers();
             saveAppCache();
+            closeUserDialog();
+            resetUserForm();
             showToast('Usuario creado');
         } catch (err) {
             appState.users = appState.users.filter(user => user.id !== optimisticUser.id);
             renderUsers();
             saveAppCache();
-            showAlert(err.message, 'No se pudo crear', 'danger');
+            document.getElementById('user-form-error').textContent = err.message;
+        } finally {
+            submit.disabled = false;
+            submit.textContent = 'Crear usuario';
         }
     });
 }
@@ -1237,6 +1332,7 @@ window.editUser = function(id) {
     const user = appState.users.find(item => item.id === id);
     if (!user) return;
     showAdminPanel('users');
+    openUserDialog('edit', user);
     document.getElementById('user-id').value = id;
     document.getElementById('user-email').value = user.email;
     document.getElementById('user-password').required = false;
@@ -1280,6 +1376,7 @@ function setupSystemAdmin() {
                     applyRemoteState(result);
                 }
                 showSettingsSavedFeedback();
+                delete settingsForm.dataset.updateDirty;
             } catch (err) {
                 appState.settings = previous;
                 applyBranding();
@@ -1857,6 +1954,7 @@ function setupForms() {
                 saveState();
                 renderActiveKids();
                 updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
+                editKidForm.reset();
             } catch (err) {
                 appState.records = previousRecords;
                 saveState();
@@ -2976,6 +3074,10 @@ function setupAdminWorkspace() {
             const heading = document.createElement('div');
             heading.className = 'pane-heading';
             heading.innerHTML = `<h2>${headings[id][0]}</h2><p>${headings[id][1]}</p>`;
+            if (id === 'users') {
+                heading.classList.add('users-pane-heading');
+                heading.innerHTML = `<div><h2>${headings[id][0]}</h2><p>${headings[id][1]}</p></div><button type="button" id="new-user-btn" class="new-user-btn"><i class="ph ph-plus"></i> Nuevo usuario</button>`;
+            }
             pane.append(heading);
         }
         children.forEach(child => pane.append(child));
@@ -2997,7 +3099,7 @@ function setupAdminWorkspace() {
     });
     const controls = document.createElement('div');
     controls.className = 'history-management';
-    controls.innerHTML = `<label class="history-scope-label">Ver registros de<select id="history-scope"><option value="current">Juego actual</option><option value="all">Todos los juegos (incluye eliminados)</option></select></label><div class="history-bulk-toolbar" data-manager-only><label class="check-label"><input id="history-select-all" type="checkbox"> Seleccionar todos los resultados</label><span id="history-selected-count" role="status">0 seleccionados</span><button id="history-clear-selection" type="button" class="btn btn-secondary">Limpiar selección</button><button id="history-delete-selected" type="button" class="btn btn-danger" disabled><i class="ph ph-trash"></i> Eliminar seleccionados</button></div>`;
+    controls.innerHTML = `<label class="history-scope-label"><span><i class="ph ph-stack"></i> Registros</span><select id="history-scope"><option value="current">Juego actual</option><option value="all">Todos los juegos</option></select></label><div class="history-bulk-toolbar" data-manager-only><label class="check-label"><input id="history-select-all" type="checkbox"><span>Seleccionar todos</span></label><span id="history-selected-count" class="selection-count" role="status">0 registros</span><div class="history-selection-actions" hidden><button id="history-clear-selection" type="button" class="selection-clear" aria-label="Limpiar selección"><i class="ph ph-x"></i><span>Limpiar</span></button><button id="history-delete-selected" type="button" class="selection-delete" disabled><i class="ph ph-trash"></i><span>Eliminar</span></button></div></div>`;
     historyListEl.before(controls);
     const pagination = document.createElement('div');
     pagination.id = 'history-pagination';
@@ -3051,10 +3153,12 @@ function renderHistoryBulkControls(records) {
     all.checked = records.length > 0 && count === records.length;
     all.indeterminate = count > 0 && count < records.length;
     all.disabled = !records.length || appState.deletingRecords;
-    document.getElementById('history-selected-count').textContent = `${count} de ${records.length} seleccionados`;
+    document.getElementById('history-selected-count').textContent = count ? `${count} seleccionados` : `${records.length} ${records.length === 1 ? 'registro' : 'registros'}`;
+    document.querySelector('.history-bulk-toolbar').classList.toggle('has-selection', count > 0);
+    document.querySelector('.history-selection-actions').hidden = !count && !appState.deletingRecords;
     const button = document.getElementById('history-delete-selected');
     button.disabled = !count || appState.deletingRecords;
-    button.textContent = appState.deletingRecords ? 'Eliminando…' : `Eliminar seleccionados${count ? ` (${count})` : ''}`;
+    button.innerHTML = `<i class="ph ${appState.deletingRecords ? 'ph-spinner' : 'ph-trash'}"></i><span>${appState.deletingRecords ? 'Eliminando…' : `Eliminar${count ? ` (${count})` : ''}`}</span>`;
 }
 
 window.changeHistoryPage = function(direction) {
@@ -3136,6 +3240,7 @@ function clearAuthenticatedState() {
     editModal.style.display = 'none';
     regFormContainer.style.display = 'none';
     passwordModal.style.display = 'none';
+    closeUserDialog();
     updateLiveSyncStatus('Sesión cerrada', 'offline');
 }
 
@@ -3207,6 +3312,102 @@ function setupLiveSync() {
         if (document.visibilityState === 'visible') scheduleLiveSync(100);
     });
     scheduleLiveSync(100);
+}
+
+let appUpdateTimer;
+let appUpdateVersion = '';
+let appUpdateChecking = false;
+let lastAppInteraction = Date.now();
+let appUpdateNoticeShown = false;
+
+function hasAppUpdateBlockers() {
+    if (pendingMutations || appState.syncingFinishes || appState.deletingRecords || appState.finishQueue.length) return true;
+    if (document.querySelector('dialog[open]')) return true;
+    if ([systemModal, editModal, passwordModal, regFormContainer].some(element => element && element.style.display !== 'none' && element.getClientRects().length)) return true;
+    return [...document.forms].some(form => form.dataset.updateDirty === 'true' && [...form.elements].some(input => input.value && !['submit', 'button', 'hidden'].includes(input.type)));
+}
+
+function captureAppUpdateView() {
+    return {
+        userId: appState.currentUser?.id || '', expiresAt: Date.now() + 300000,
+        view: document.querySelector('.nav-btn.active')?.dataset.target || 'home-view',
+        panel: appState.adminPanel, filter: getCurrentHistoryFilterType(),
+        scope: document.getElementById('history-scope')?.value, search: searchInput.value,
+        activeSearch: appState.activeSearchTerm, activePage: appState.activePage,
+        historyPage: appState.historyPage, selected: [...appState.historySelection], scroll: window.scrollY
+    };
+}
+
+function restoreAppUpdateView() {
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem('piscinaUpdateView') || 'null'); }
+    catch { return; }
+    sessionStorage.removeItem('piscinaUpdateView');
+    if (!saved || saved.expiresAt < Date.now() || saved.userId !== (appState.currentUser?.id || '')) return;
+    searchInput.value = String(saved.search || '');
+    activeSearchInput.value = String(saved.activeSearch || '');
+    appState.activeSearchTerm = activeSearchInput.value;
+    appState.activePage = Math.max(1, Number(saved.activePage) || 1);
+    appState.historyPage = Math.max(1, Number(saved.historyPage) || 1);
+    appState.historySelection = new Set(Array.isArray(saved.selected) ? saved.selected : []);
+    document.getElementById('history-scope').value = saved.scope === 'all' ? 'all' : 'current';
+    filterBtns.forEach(button => button.classList.toggle('active', button.dataset.filter === saved.filter));
+    [...navBtns].find(button => button.dataset.target === saved.view)?.click();
+    showAdminPanel(saved.panel || 'history');
+    renderActiveKids(); updateAdminDashboard(getCurrentHistoryFilterType());
+    requestAnimationFrame(() => window.scrollTo(0, Number(saved.scroll) || 0));
+    showToast('Aplicación actualizada');
+}
+
+function applyPendingAppUpdate() {
+    if (!appUpdateVersion || document.visibilityState !== 'visible') return false;
+    if (hasAppUpdateBlockers() || Date.now() - lastAppInteraction < 2000) return false;
+    sessionStorage.setItem('piscinaUpdateView', JSON.stringify(captureAppUpdateView()));
+    sessionStorage.setItem('piscinaUpdatedTo', JSON.stringify({ version: appUpdateVersion, at: Date.now() }));
+    saveAppCache();
+    location.reload();
+    return true;
+}
+
+async function checkAppVersion() {
+    if (appUpdateChecking || !navigator.onLine) return;
+    if (appUpdateVersion) { applyPendingAppUpdate(); return; }
+    appUpdateChecking = true;
+    try {
+        const response = await fetch('version.json', { cache: 'no-store' });
+        if (!response.ok) return;
+        const release = await response.json();
+        if (!release.version || release.version === APP_VERSION) return;
+        const previous = JSON.parse(sessionStorage.getItem('piscinaUpdatedTo') || 'null');
+        if (previous?.version === release.version && Date.now() - previous.at < 120000) return;
+        appUpdateVersion = release.version;
+        const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null;
+        await registration?.update?.().catch(() => {});
+        if (!applyPendingAppUpdate() && !appUpdateNoticeShown) {
+            appUpdateNoticeShown = true;
+            showToast('Actualización lista. Se aplicará cuando termines tus cambios.');
+        }
+    } catch {} finally { appUpdateChecking = false; }
+}
+
+function setupAppUpdates() {
+    document.addEventListener('input', event => {
+        lastAppInteraction = Date.now();
+        if (event.target.form) event.target.form.dataset.updateDirty = 'true';
+    });
+    document.addEventListener('change', event => {
+        lastAppInteraction = Date.now();
+        if (event.target.form) event.target.form.dataset.updateDirty = 'true';
+    });
+    document.addEventListener('pointerdown', () => { lastAppInteraction = Date.now(); }, { passive: true });
+    document.addEventListener('reset', event => { if (event.target instanceof HTMLFormElement) delete event.target.dataset.updateDirty; }, true);
+    window.addEventListener('focus', checkAppVersion);
+    window.addEventListener('online', checkAppVersion);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkAppVersion(); });
+    if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', event => { if (event.data?.type === 'APP_UPDATED') checkAppVersion(); });
+    appUpdateTimer = setInterval(() => { if (appUpdateVersion) applyPendingAppUpdate(); }, 2500);
+    setInterval(checkAppVersion, 60000);
+    setTimeout(checkAppVersion, 5000);
 }
 
 document.addEventListener('DOMContentLoaded', init);
