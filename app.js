@@ -25,6 +25,7 @@ let liveChannel;
 let pushReady = false;
 let backgroundNotificationsReady = false;
 let restoringPushSubscription;
+let pushRestoreCheckedAt = 0;
 let legacySync = false;
 const READ_ACTIONS = new Set(['health', 'bootstrap', 'sync', 'getPushConfig', 'verifySectionPassword', 'listUsers']);
 const USE_LOCAL_RECORD_CACHE = !API_URL.trim();
@@ -94,29 +95,46 @@ async function apiRequest(action, data = {}) {
     if (!isRemoteMode()) return null;
     const mutation = !READ_ACTIONS.has(action);
     if (mutation) { pendingMutations++; mutationEpoch++; }
-    const controller = new AbortController();
     const requestToken = data.token || appState.token;
-    const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     try {
-        const response = await fetch(API_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ action, token: requestToken, ...data }),
-            signal: controller.signal
-        });
-        const result = await response.json();
-        if (!result.ok) {
-            const error = new Error(result.error || 'Error en el API');
-            error.code = result.code;
-            if (error.code === 'AUTH_REQUIRED' && requestToken === appState.token) clearAuthenticatedState();
-            throw error;
+        for (let attempt = 0; ; attempt++) {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+            try {
+                const response = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ action, token: requestToken, ...data }),
+                    signal: controller.signal
+                });
+                if (!response.ok) {
+                    const error = new Error('No se pudo conectar con el servidor. Intenta de nuevo.');
+                    error.transient = response.status >= 500 || response.status === 429;
+                    throw error;
+                }
+                const result = await response.json();
+                if (!result.ok) {
+                    const error = new Error(result.error || 'Error en el API');
+                    error.code = result.code;
+                    // Older deployments return Google's lock timeout without a code.
+                    error.busy = result.code === 'SERVER_BUSY' || /Lock timeout|tiempo de espera.*bloqueo|bloqueo.*demasiado tiempo/i.test(error.message);
+                    if (error.code === 'AUTH_REQUIRED' && requestToken === appState.token) clearAuthenticatedState();
+                    throw error;
+                }
+                return result;
+            } catch (error) {
+                const idempotent = READ_ACTIONS.has(action) || action === 'createRecord' && !!data.record?.id;
+                const transient = error.name === 'AbortError' || error instanceof TypeError || error.transient;
+                if (attempt < 3 && navigator.onLine && (error.busy || idempotent && transient)) {
+                    clearTimeout(timeout);
+                    await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt + Math.random() * 400));
+                    continue;
+                }
+                if (error.name === 'AbortError') throw new Error('El servidor está tardando. Revisa la conexión y vuelve a intentar.');
+                throw error;
+            } finally { clearTimeout(timeout); }
         }
-        return result;
-    } catch (error) {
-        if (error.name === 'AbortError') throw new Error('El servidor tardo demasiado. Intenta de nuevo cuando la conexion este estable.');
-        throw error;
     } finally {
-        clearTimeout(timeout);
         if (mutation) {
             pendingMutations--;
             mutationEpoch++;
@@ -335,13 +353,14 @@ async function init() {
     setupAssistant();
     setupLiveSync();
     setupAppUpdates();
-    startGlobalTimer();
     await bootstrapApp();
     await ensureUnlockedActiveSection();
     renderActiveKids();
     updateAdminDashboard('today');
     processFinishQueue();
     restoreAppUpdateView();
+    restoreRegistrationDraft();
+    startGlobalTimer();
 }
 
 // Format Currency
@@ -698,7 +717,7 @@ async function requestNotificationAccess() {
     updateNotificationButton();
     if (permission === 'granted') {
         requestWakeLock();
-        await restorePushSubscription();
+        await restorePushSubscription(true);
         sendBrowserNotification('Alertas activadas', 'La app avisara cuando un tiempo termine.');
         playAlarm(1);
     }
@@ -755,8 +774,11 @@ function notifyExpiredRecords(ids, forceLocal = false) {
     } else records.forEach(record => sendBrowserNotification('Tiempo terminado', `${record.kidName} · ${record.sectionName || getSectionName(record.sectionId)} · Ya terminó su tiempo.`, `expired-${record.id}-${record.endTime}`));
 }
 
-async function restorePushSubscription() {
+async function restorePushSubscription(force = false) {
     if (restoringPushSubscription) return restoringPushSubscription;
+    if (!force && Date.now() - pushRestoreCheckedAt < (pushReady ? 3600000 : 60000)) return;
+    if (!appState.token || !appState.notificationsEnabled || getNotificationPermission() !== 'granted') return;
+    pushRestoreCheckedAt = Date.now();
     restoringPushSubscription = performPushRestore();
     try { return await restoringPushSubscription; }
     finally { restoringPushSubscription = null; }
@@ -771,7 +793,6 @@ async function performPushRestore() {
             pushReady = false;
             backgroundNotificationsReady = false;
             updateNotificationButton();
-            showToast('Alertas con app abierta activas. Actualiza code.gs para habilitar los avisos con la app cerrada.');
             return;
         }
         const registration = await registerServiceWorker();
@@ -782,13 +803,11 @@ async function performPushRestore() {
             pushReady = true;
             backgroundNotificationsReady = config.backgroundReady === true || config.backgroundReady === undefined && config.relayReady === true;
             updateNotificationButton();
-            if (config.setupError) showToast(isAdmin() ? config.setupError : 'Walter debe autorizar los avisos de Google para recibirlos con la app cerrada.');
         }
     } catch (error) {
         pushReady = false;
         backgroundNotificationsReady = false;
         updateNotificationButton();
-        showToast('Alertas locales activas; se reintentará la conexión de notificaciones.');
     }
 }
 
@@ -971,6 +990,7 @@ function queueBackgroundBootstrap(delay = 120) {
             updateAdminDashboard(getCurrentHistoryFilterType());
             processFinishQueue();
             restorePushSubscription();
+            restoreRegistrationDraft();
         }).catch(() => updateSyncStatus());
     }, delay);
 }
@@ -1797,7 +1817,50 @@ function setupNavigation() {
 }
 
 // Forms & Modals
+function registrationDraftKey() {
+    return `piscinaRegistrationDraft:${appState.currentUser?.id || 'local'}`;
+}
+
+function saveRegistrationDraft() {
+    if (!appState.currentUser) return;
+    const draft = {
+        kidName: document.getElementById('kid-name').value,
+        parentName: document.getElementById('parent-name').value,
+        parentPhone: document.getElementById('parent-phone').value,
+        serviceId: timeSelect.value, sectionId: appState.activeSectionId,
+        pendingRecord: addKidForm.dataset.pendingRecord || ''
+    };
+    if (draft.kidName || draft.parentName || draft.parentPhone || draft.pendingRecord) {
+        sessionStorage.setItem(registrationDraftKey(), JSON.stringify(draft));
+    } else sessionStorage.removeItem(registrationDraftKey());
+}
+
+function restoreRegistrationDraft() {
+    if (!appState.currentUser || regFormContainer.classList.contains('open')) return;
+    let draft;
+    try { draft = JSON.parse(sessionStorage.getItem(registrationDraftKey()) || 'null'); } catch { return; }
+    if (!draft) return;
+    const section = getActiveSections().find(s => s.id === draft.sectionId);
+    if (!section || !isSectionUnlocked(section)) return;
+    appState.activeSectionId = section.id;
+    renderSectionSwitcher();
+    document.getElementById('kid-name').value = draft.kidName || '';
+    document.getElementById('parent-name').value = draft.parentName || '';
+    document.getElementById('parent-phone').value = draft.parentPhone || '';
+    timeSelect.value = draft.serviceId;
+    addKidForm.dataset.pendingRecord = draft.pendingRecord || '';
+    addKidForm.dataset.updateDirty = 'true';
+    regFormContainer.style.display = 'flex';
+    regFormContainer.classList.add('open');
+}
+
 function setupForms() {
+    addKidForm.addEventListener('input', saveRegistrationDraft);
+    addKidForm.addEventListener('change', saveRegistrationDraft);
+    addKidForm.addEventListener('reset', () => {
+        delete addKidForm.dataset.pendingRecord;
+        sessionStorage.removeItem(registrationDraftKey());
+    });
     const openRegistrationForm = () => {
         regFormContainer.style.display = 'flex';
         regFormContainer.classList.remove('closing');
@@ -1805,6 +1868,7 @@ function setupForms() {
         setTimeout(() => document.getElementById('kid-name').focus(), 180);
     };
     const closeRegistrationForm = () => {
+        if (addKidForm.dataset.submitting === 'true') return;
         regFormContainer.classList.remove('open');
         regFormContainer.classList.add('closing');
         setTimeout(() => {
@@ -1819,6 +1883,7 @@ function setupForms() {
     });
 
     cancelAddBtn.addEventListener('click', () => {
+        if (addKidForm.dataset.submitting === 'true') return;
         closeRegistrationForm();
         addKidForm.reset();
     });
@@ -1829,6 +1894,7 @@ function setupForms() {
 
     addKidForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (addKidForm.dataset.submitting === 'true') return;
         if (!getCurrentSection() || !appState.services.some(s => s.active)) {
             showAlert('Walter debe crear un juego visible y una tarifa activa antes de registrar ingresos.', 'Configuración pendiente', 'warning');
             return;
@@ -1843,11 +1909,12 @@ function setupForms() {
         const durationMinutes = Number(selectedService.durationMinutes);
         const price = Number(selectedService.price);
         
-        const now = Date.now();
+        const pendingRecord = JSON.parse(addKidForm.dataset.pendingRecord || 'null');
+        const now = pendingRecord?.startTime || Date.now();
         const endTime = now + (durationMinutes * 60 * 1000);
         
         const newRecord = {
-            id: 'rec_' + now,
+            id: pendingRecord?.id || `rec_${crypto.randomUUID()}`,
             kidName,
             parentName,
             parentPhone,
@@ -1864,32 +1931,34 @@ function setupForms() {
             updatedAt: now,
             syncState: isRemoteMode() ? 'saving' : 'synced'
         };
-        const previousRecords = [...appState.records];
-        appState.records.unshift(newRecord);
-        appState.activePage = 1;
-        saveState();
-        addKidForm.reset();
-        closeRegistrationForm();
-        renderActiveKids();
-        updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
+        addKidForm.dataset.pendingRecord = JSON.stringify(newRecord);
+        saveRegistrationDraft();
+        addKidForm.dataset.submitting = 'true';
+        const controls = [...addKidForm.elements].filter(control => !control.disabled);
+        controls.forEach(control => { control.disabled = true; });
+        const submitLabel = submitBtn.textContent;
+        submitBtn.textContent = 'Guardando…';
         
         try {
             if (isRemoteMode()) {
                 const result = await apiRequest('createRecord', { record: newRecord });
-                appState.records = appState.records.map(record => record.id === newRecord.id ? result.record : record);
+                appState.records = [result.record, ...appState.records.filter(record => record.id !== newRecord.id)];
             } else {
-                appState.records = appState.records.map(record => record.id === newRecord.id ? { ...record, syncState: 'synced' } : record);
+                appState.records.unshift({ ...newRecord, syncState: 'synced' });
             }
+            appState.activePage = 1;
+            delete addKidForm.dataset.submitting;
+            addKidForm.reset();
+            closeRegistrationForm();
             saveState();
             renderActiveKids();
             updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
         } catch (err) {
-            appState.records = previousRecords;
-            saveState();
-            renderActiveKids();
-            updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
-            showAlert(err.message, 'No se pudo crear', 'danger');
+            showAlert(`${err.message} Los datos del ingreso se conservaron para reintentar.`, 'Ingreso pendiente de confirmar', 'warning');
         } finally {
+            delete addKidForm.dataset.submitting;
+            controls.forEach(control => { control.disabled = false; });
+            submitBtn.textContent = submitLabel;
             submitBtn.disabled = false;
         }
     });
@@ -3232,10 +3301,12 @@ function clearAuthenticatedState() {
     stateRevision = '';
     pushReady = false;
     backgroundNotificationsReady = false;
+    pushRestoreCheckedAt = 0;
     clearTimeout(liveSyncTimer);
     clearTimeout(appState.syncRetryTimer);
     ['piscinaToken', 'piscinaRecords', APP_CACHE_KEY, 'piscinaFinishQueue'].forEach(key => localStorage.removeItem(key));
-    sessionStorage.clear();
+    ['piscinaUpdateView', 'piscinaUpdatedTo'].forEach(key => sessionStorage.removeItem(key));
+    addKidForm.reset();
     setAuthenticated(false);
     editModal.style.display = 'none';
     regFormContainer.style.display = 'none';
@@ -3334,7 +3405,9 @@ function captureAppUpdateView() {
         panel: appState.adminPanel, filter: getCurrentHistoryFilterType(),
         scope: document.getElementById('history-scope')?.value, search: searchInput.value,
         activeSearch: appState.activeSearchTerm, activePage: appState.activePage,
-        historyPage: appState.historyPage, selected: [...appState.historySelection], scroll: window.scrollY
+        historyPage: appState.historyPage, selected: [...appState.historySelection], scroll: window.scrollY,
+        alerted: [...appState.alertedIds], soonAlerted: [...appState.soonAlerted],
+        selectionMode: appState.selectionMode, selectedExpired: [...appState.selectedExpiredIds]
     };
 }
 
@@ -3350,6 +3423,10 @@ function restoreAppUpdateView() {
     appState.activePage = Math.max(1, Number(saved.activePage) || 1);
     appState.historyPage = Math.max(1, Number(saved.historyPage) || 1);
     appState.historySelection = new Set(Array.isArray(saved.selected) ? saved.selected : []);
+    appState.alertedIds = new Set(Array.isArray(saved.alerted) ? saved.alerted : []);
+    appState.soonAlerted = new Set(Array.isArray(saved.soonAlerted) ? saved.soonAlerted : []);
+    appState.selectionMode = !!saved.selectionMode;
+    appState.selectedExpiredIds = new Set(Array.isArray(saved.selectedExpired) ? saved.selectedExpired : []);
     document.getElementById('history-scope').value = saved.scope === 'all' ? 'all' : 'current';
     filterBtns.forEach(button => button.classList.toggle('active', button.dataset.filter === saved.filter));
     [...navBtns].find(button => button.dataset.target === saved.view)?.click();
@@ -3400,6 +3477,7 @@ function setupAppUpdates() {
         if (event.target.form) event.target.form.dataset.updateDirty = 'true';
     });
     document.addEventListener('pointerdown', () => { lastAppInteraction = Date.now(); }, { passive: true });
+    document.addEventListener('keydown', () => { lastAppInteraction = Date.now(); });
     document.addEventListener('reset', event => { if (event.target instanceof HTMLFormElement) delete event.target.dataset.updateDirty; }, true);
     window.addEventListener('focus', checkAppVersion);
     window.addEventListener('online', checkAppVersion);

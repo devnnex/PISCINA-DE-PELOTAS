@@ -10,7 +10,46 @@ const SHEETS = {
 
 const SESSION_HOURS = 12;
 let SETUP_READY = false;
-const READ_ACTIONS = ['health', 'bootstrap', 'sync', 'listUsers', 'getPushConfig', 'verifySectionPassword'];
+const READ_ACTIONS = ['health', 'bootstrap', 'sync', 'listUsers', 'verifySectionPassword'];
+const STATE_ACTIONS = ['createRecord', 'updateRecord', 'finishRecord', 'finishRecordsBatch', 'deleteRecord', 'deleteRecordsBatch', 'createUser', 'updateUser', 'setUserAccess', 'deleteUser', 'resetUserPassword', 'changeOwnPassword', 'saveSettings', 'saveService', 'deleteService', 'saveSection', 'deleteSection'];
+
+function serverBusy_() {
+  const error = new Error('El servidor está atendiendo otro registro. Reintentando…');
+  error.code = 'SERVER_BUSY';
+  return error;
+}
+
+function acquireWriteLock_(lock) {
+  if (!lock.tryLock(800)) throw serverBusy_();
+}
+
+function stateWriteInFlight_() {
+  const props = PropertiesService.getScriptProperties();
+  if (!Number(props.getProperty('PISCINA_WRITE_INFLIGHT') || 0)) return false;
+  const lock = LockService.getScriptLock();
+  // Never wait behind a writer. If no writer owns the lock, recover a marker
+  // left by an execution Google terminated before its finally block ran.
+  if (!lock.tryLock(1)) return true;
+  try {
+    if (Number(props.getProperty('PISCINA_WRITE_INFLIGHT') || 0)) {
+      bumpRevision_();
+      props.setProperty('PISCINA_WRITE_INFLIGHT', '0');
+    }
+    return false;
+  } finally { lock.releaseLock(); }
+}
+
+function ensureRequestSetup_() {
+  if (SETUP_READY) return;
+  if (PropertiesService.getScriptProperties().getProperty('PISCINA_SETUP_SEEDED_V5') === 'true') {
+    SETUP_READY = true;
+    return;
+  }
+  const lock = LockService.getScriptLock();
+  acquireWriteLock_(lock);
+  try { setup_(); SpreadsheetApp.flush(); }
+  finally { lock.releaseLock(); }
+}
 
 function stateRevision_() {
   return PropertiesService.getScriptProperties().getProperty('PISCINA_REVISION') || 'initial';
@@ -50,33 +89,61 @@ function doPost(e) {
 function handleRequest_(e) {
   const lock = LockService.getScriptLock();
   let locked = false;
+  let changingState = false;
   try {
     const payload = parsePayload_(e);
-    const action = payload.action || (e.parameter && e.parameter.action);
-    lock.waitLock(5000);
-    locked = true;
-    setup_();
+    const action = payload.action || (e && e.parameter && e.parameter.action);
+    ensureRequestSetup_();
+    // Polling and snapshots never queue ahead of cashiers' writes. Capture the
+    // revision BEFORE reading: a concurrent commit must be fetched on the next poll.
+    const readOnly = READ_ACTIONS.indexOf(action) !== -1;
+    if (!readOnly && action !== 'sendExpiredPushAlerts') {
+      acquireWriteLock_(lock);
+      locked = true;
+    }
+    const writing = readOnly && stateWriteInFlight_();
+    const revision = stateRevision_();
 
     // Polls with no changes avoid reading and serializing the records sheet.
     if (action === 'sync') {
       const user = requireAuth_(payload.token);
-      if (payload.revision && payload.revision === stateRevision_()) {
-        return json_({ ok: true, unchanged: true, revision: stateRevision_(), user: publicUser_(user) });
+      if (payload.revision && payload.revision === revision) {
+        return json_({ ok: true, unchanged: true, revision, user: publicUser_(user) });
       }
     }
     if (action === 'sendExpiredPushAlerts') {
       requireAuth_(payload.token);
-      lock.releaseLock();
-      locked = false;
       return json_({ ...sendExpiredPushAlerts_(payload.recordIds || []), apiVersion: 5 });
     }
+    const props = PropertiesService.getScriptProperties();
+    if (writing) throw serverBusy_();
+    changingState = STATE_ACTIONS.indexOf(action) !== -1;
+    if (changingState) props.setProperty('PISCINA_WRITE_INFLIGHT', String(Date.now() + 360000));
     const result = dispatchRequest_(action, payload);
-    if (result.ok && READ_ACTIONS.indexOf(action) === -1 && action !== 'sendExpiredPushAlerts' && action !== 'savePushSubscription') bumpRevision_();
-    return json_({ ...result, apiVersion: 5, notificationVersion: 2, revision: stateRevision_() });
+    if (readOnly && (stateWriteInFlight_() || revision !== stateRevision_())) throw serverBusy_();
+    if (changingState) {
+      bumpRevision_();
+      props.setProperty('PISCINA_WRITE_INFLIGHT', '0');
+      changingState = false;
+    }
+    if (locked) {
+      SpreadsheetApp.flush();
+      lock.releaseLock();
+      locked = false;
+    }
+    return json_({ ...result, apiVersion: 5, notificationVersion: 2, concurrencyVersion: 1, revision: readOnly ? revision : stateRevision_() });
   } catch (err) {
     return json_({ ok: false, error: err.message || String(err), code: err.code || 'REQUEST_FAILED' });
   } finally {
-    if (locked) lock.releaseLock();
+    if (locked) {
+      try {
+        // A failing operation may already have changed a row; readers must refresh.
+        if (changingState) {
+          bumpRevision_();
+          PropertiesService.getScriptProperties().setProperty('PISCINA_WRITE_INFLIGHT', '0');
+        } else SpreadsheetApp.flush();
+      } finally { lock.releaseLock(); }
+    }
   }
 }
 
@@ -89,7 +156,6 @@ function dispatchRequest_(action, payload) {
 
     switch (action) {
       case 'bootstrap':
-        ensureNativePushSetup_();
         return snapshot_(user);
       case 'sync':
         return snapshot_(user);
@@ -210,14 +276,16 @@ function ensureNativePushSetup_(force) {
       props.setProperties({ NATIVE_WEB_PUSH_PRIVATE_KEY: pushBase64_(privateKey), NATIVE_WEB_PUSH_PUBLIC_KEY: publicKey });
     }
     const lastCheck = Number(props.getProperty('PISCINA_PUSH_TRIGGER_CHECKED') || 0);
-    if (force || !props.getProperty('PISCINA_PUSH_TRIGGER_ID') || Date.now() - lastCheck > 86400000) {
+    const retryDelay = props.getProperty('PISCINA_PUSH_TRIGGER_ID') ? 86400000 : 300000;
+    if (force || !lastCheck || Date.now() - lastCheck > retryDelay) {
+      props.setProperty('PISCINA_PUSH_TRIGGER_CHECKED', String(Date.now()));
       const id = installNotificationTrigger();
       props.setProperty('PISCINA_PUSH_TRIGGER_ID', id);
       props.setProperty('PISCINA_PUSH_TRIGGER_CHECKED', String(Date.now()));
     }
     backgroundReady = !!props.getProperty('PISCINA_PUSH_TRIGGER_ID');
-    props.setProperty('PISCINA_PUSH_SETUP_ERROR', '');
-    return { publicKey, backgroundReady };
+    if (backgroundReady) props.setProperty('PISCINA_PUSH_SETUP_ERROR', '');
+    return { publicKey, backgroundReady, error: backgroundReady ? '' : 'Google requiere autorizar las notificaciones. El propietario debe ejecutar activarNotificaciones en Apps Script y aceptar los permisos.' };
   } catch (error) {
     const message = 'Google requiere autorizar las notificaciones. El propietario debe ejecutar activarNotificaciones en Apps Script y aceptar los permisos.';
     props.setProperty('PISCINA_PUSH_SETUP_ERROR', String(error.message || error).slice(0, 500));
@@ -629,8 +697,8 @@ function changeOwnPassword_(user, currentPassword, newPassword) {
   return freshUser;
 }
 
-function getRecords_() {
-  return rows_(SHEETS.records).map(r => ({
+function publicRecord_(r) {
+  return {
     id: r.id,
     kidName: r.kidName,
     parentName: r.parentName,
@@ -641,23 +709,41 @@ function getRecords_() {
     endTime: Number(r.endTime || 0),
     isActive: r.isActive === true || r.isActive === 'TRUE' || r.isActive === 'true',
     createdAt: Number(r.createdAt || 0),
-    updatedAt: Number(r.updatedAt || 0)
-    ,
+    updatedAt: Number(r.updatedAt || 0),
     serviceId: r.serviceId || '',
     serviceName: r.serviceName || '',
     sectionId: r.sectionId || 'game_pool',
     sectionName: r.sectionName || 'Piscina de pelotas'
-  }));
+  };
+}
+
+function getRecords_() {
+  return rows_(SHEETS.records).map(publicRecord_);
+}
+
+function findRecord_(id) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEETS.records);
+  const count = sheet.getLastRow() - 1;
+  if (count <= 0) return null;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const column = headers.indexOf('id');
+  if (column < 0) throw new Error('Estructura de registros inválida');
+  const index = sheet.getRange(2, column + 1, count, 1).getValues().findIndex(row => String(row[0]) === String(id));
+  if (index < 0) return null;
+  const values = sheet.getRange(index + 2, 1, 1, headers.length).getValues()[0];
+  const record = { _row: index + 2 };
+  headers.forEach((header, i) => { record[header] = values[i]; });
+  return record;
 }
 
 function createRecord_(input) {
   if (!input || typeof input !== 'object') throw new Error('Registro requerido');
-  const existing = input.id && getRecords_().find(r => r.id === input.id);
-  if (existing) return existing;
+  const existing = input.id && findRecord_(input.id);
+  if (existing) return publicRecord_(existing);
   const now = Date.now();
   const service = input.serviceId ? getServices_().find(item => item.id === input.serviceId && item.active) : null;
   const section = input.sectionId ? getSections_().find(item => item.id === input.sectionId && item.active) : getDefaultSection_();
-  if (!section || !getSections_().some(s => s.id === section.id && s.active)) throw new Error('Seccion no valida');
+  if (!section || !section.active) throw new Error('Seccion no valida');
   if (!service) throw new Error('Tarifa no válida o eliminada');
   const record = {
     id: input.id || uid_('rec'),
@@ -890,13 +976,11 @@ function getPushEligibleExpiredRecords_(recordIds) {
   const now = Date.now();
   const selected = (recordIds || []).filter(Boolean).map(String);
   const selectedSet = selected.length ? selected.reduce((acc, id) => (acc[id] = true, acc), {}) : null;
-  const pushed = {};
-  rows_(SHEETS.records).forEach(row => { pushed[row.id] = Number(row.pushAlertedEndTime || 0); });
-  return getRecords_().filter(record => {
-    if (!record.isActive || Number(record.endTime || 0) > now) return false;
+  return rows_(SHEETS.records).filter(record => {
+    if (!(record.isActive === true || record.isActive === 'TRUE' || record.isActive === 'true') || Number(record.endTime || 0) > now) return false;
     if (selectedSet && !selectedSet[record.id]) return false;
-    return pushed[record.id] !== Number(record.endTime);
-  });
+    return Number(record.pushAlertedEndTime || 0) !== Number(record.endTime);
+  }).map(publicRecord_);
 }
 
 function getActivePushSubscriptions_() {

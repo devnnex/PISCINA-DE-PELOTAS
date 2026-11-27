@@ -51,8 +51,9 @@ async function device(h, { operator = false, mobile = false, notifications = fal
   }
   await context.route('https://script.google.com/**', async route => {
     const payload = JSON.parse(route.request().postData() || '{}');
-    const result = h.call(payload.action, payload, payload.token);
-    if (h.beforeResponse) await h.beforeResponse(payload, result);
+    const override = h.beforeRequest ? await h.beforeRequest(payload) : null;
+    const result = override || h.call(payload.action, payload, payload.token);
+    if (h.beforeResponse && await h.beforeResponse(payload, result) === 'abort') { await route.abort(); return; }
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify(result), headers: { 'Access-Control-Allow-Origin': '*' } });
   });
   await context.route(/https:\/\/(?:fonts\.|unpkg\.)/, route => route.abort());
@@ -286,5 +287,104 @@ test('a published update waits for drafts then reloads automatically and restore
   await Promise.all([page.waitForEvent('framenavigated'), page.evaluate(() => applyPendingAppUpdate()).catch(() => {})]);
   await page.waitForFunction(() => document.body.classList.contains('is-authenticated') && appState.adminPanel === 'tariffs');
   assert.equal(await page.locator('#admin-pane-tariffs').isVisible(), true);
+  assert.deepEqual(errors, []); await context.close();
+});
+
+async function fillRegistration(page, name = 'Ingreso de prueba') {
+  await page.locator('[data-target="home-view"]').click();
+  await page.locator('#add-kid-btn').click();
+  await page.locator('#kid-name').fill(name);
+  await page.locator('#parent-name').fill('Responsable');
+  await page.locator('#parent-phone').fill('3001234567');
+}
+
+test('operators can register while the server is busy; retries keep one ID and never duplicate the payment', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h, { operator: true, mobile: true });
+  const ids = [];
+  h.beforeRequest = payload => {
+    if (payload.action !== 'createRecord') return;
+    ids.push(payload.record.id);
+    if (ids.length < 3) return { ok: false, code: 'SERVER_BUSY', error: 'Servidor ocupado' };
+  };
+  await fillRegistration(page);
+  await page.locator('#add-kid-form button[type="submit"]').click();
+  await page.waitForFunction(() => appState.records.some(r => r.kidName === 'Ingreso de prueba'), null, { timeout: 15000 });
+  assert.equal(new Set(ids).size, 1);
+  assert.equal(ids.length, 3);
+  assert.equal(h.call('bootstrap').records.filter(r => r.kidName === 'Ingreso de prueba').length, 1);
+  await page.locator('#reg-form-container').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('a committed registration with a lost response retries safely instead of creating a second record', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h, { operator: true });
+  let attempts = 0;
+  h.beforeResponse = payload => {
+    if (payload.action === 'createRecord' && ++attempts === 1) return 'abort';
+  };
+  await fillRegistration(page, 'Respuesta perdida');
+  await page.locator('#add-kid-form button[type="submit"]').click();
+  await page.waitForFunction(() => appState.records.some(r => r.kidName === 'Respuesta perdida'), null, { timeout: 15000 });
+  assert.equal(attempts, 2);
+  assert.equal(h.call('bootstrap').records.filter(r => r.kidName === 'Respuesta perdida').length, 1);
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('a rejected registration keeps its fields and ID through reload so the operator can retry', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h, { operator: true });
+  h.beforeRequest = payload => payload.action === 'createRecord' ? { ok: false, error: 'No se pudo validar la tarifa', code: 'REQUEST_FAILED' } : null;
+  await fillRegistration(page, 'Borrador conservado');
+  await page.locator('#add-kid-form button[type="submit"]').click();
+  await page.waitForFunction(() => document.getElementById('system-modal').style.display === 'flex');
+  assert.equal(await page.locator('#kid-name').inputValue(), 'Borrador conservado');
+  const id = await page.evaluate(() => JSON.parse(addKidForm.dataset.pendingRecord).id);
+  await page.reload();
+  await page.waitForFunction(() => document.body.classList.contains('is-authenticated') && regFormContainer.classList.contains('open'));
+  assert.equal(await page.locator('#kid-name').inputValue(), 'Borrador conservado');
+  assert.equal(await page.locator('#parent-phone').inputValue(), '3001234567');
+  assert.equal(await page.evaluate(() => JSON.parse(addKidForm.dataset.pendingRecord).id), id);
+  h.beforeRequest = null;
+  await page.locator('#add-kid-form button[type="submit"]').click();
+  await page.waitForFunction(id => appState.records.some(r => r.id === id), id);
+  assert.equal(h.call('bootstrap').records.filter(r => r.id === id).length, 1);
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('restoring granted notifications is silent and repeated focus events do not resubscribe', async () => {
+  const h = fixture(1);
+  h.context.ScriptApp.newTrigger = () => { throw new Error('Google permission required'); };
+  const { page, context, errors } = await device(h, { notifications: 'push' });
+  await page.locator('[data-target="home-view"]').click();
+  await page.locator('#notification-toggle-btn').click();
+  await page.waitForFunction(() => pushReady);
+  let requests = 0;
+  h.beforeRequest = payload => { if (['getPushConfig', 'savePushSubscription'].includes(payload.action)) requests++; };
+  await page.evaluate(async () => {
+    for (let i = 0; i < 5; i++) document.dispatchEvent(new Event('visibilitychange'));
+    await restorePushSubscription();
+  });
+  assert.equal(requests, 0);
+  await page.evaluate(() => restorePushSubscription(true));
+  assert.equal(requests, 2);
+  assert.equal(await page.locator('.app-toast:visible').count(), 0);
+  assert.deepEqual(errors, []); await context.close();
+});
+
+test('active countdowns do not delay an automatic update and keep their original deadlines after reload', async () => {
+  const h = fixture(3); const { page, context, errors } = await device(h, { operator: true });
+  const deadlines = h.call('bootstrap').records.map(r => [r.id, r.endTime]);
+  await page.evaluate(() => {
+    appState.alertedIds.add('already-alerted'); appState.soonAlerted.add('already-soon');
+    appState.selectionMode = true; appState.selectedExpiredIds.add('r0');
+  });
+  await context.route('**/version.json', route => route.fulfill({ contentType: 'application/json', body: '{"version":"active-timer-release"}' }));
+  await Promise.all([
+    page.waitForEvent('framenavigated'),
+    page.evaluate(async () => { lastAppInteraction = 0; await checkAppVersion(); }).catch(() => {})
+  ]);
+  await page.waitForFunction(() => document.body.classList.contains('is-authenticated') && appState.records.length === 3 && appState.alertedIds.has('already-alerted'));
+  assert.deepEqual(await page.evaluate(() => appState.records.map(r => [r.id, r.endTime])), deadlines);
+  assert.equal(await page.evaluate(() => appState.records.every(r => r.isActive && r.endTime > Date.now())), true);
+  assert.equal(await page.evaluate(() => appState.soonAlerted.has('already-soon') && appState.selectedExpiredIds.has('r0')), true);
   assert.deepEqual(errors, []); await context.close();
 });

@@ -2,6 +2,65 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHarness } = require('./backend-harness.cjs');
 
+test('polling and snapshots never acquire the write lock; busy writes can be safely retried by any operator', () => {
+  const h = createHarness();
+  const first = h.call('bootstrap', {}, 'operator-token');
+  const lock = h.context.LockService.getScriptLock();
+  lock.waitLock();
+  try {
+    assert.equal(h.call('sync', { revision: first.revision }, 'operator-token').unchanged, true);
+    assert.equal(h.call('bootstrap', {}, 'operator-token').ok, true);
+    assert.equal(h.call('health').ok, true);
+    const busy = h.call('createRecord', { record: { ...h.record('busy-retry'), serviceId: 'svc_15' } }, 'operator-token');
+    assert.equal(busy.code, 'SERVER_BUSY');
+    assert.equal(h.sheets.get('Records').getLastRow(), 1);
+  } finally { lock.releaseLock(); }
+  const payload = { record: { ...h.record('busy-retry'), serviceId: 'svc_15' } };
+  assert.equal(h.call('createRecord', payload, 'operator-token').ok, true);
+  assert.equal(h.call('createRecord', payload, 'operator-token').ok, true);
+  assert.equal(h.call('bootstrap').records.length, 1);
+});
+
+test('a snapshot spanning a concurrent commit is retried instead of advertising inconsistent data as current', () => {
+  const h = createHarness(); const getRecords = h.context.getRecords_;
+  let concurrent = true;
+  h.context.getRecords_ = () => {
+    const records = getRecords();
+    if (concurrent) {
+      concurrent = false;
+      assert.equal(h.call('createRecord', { record: { ...h.record('concurrent'), serviceId: 'svc_15' } }, 'operator-token').ok, true);
+    }
+    return records;
+  };
+  assert.equal(h.call('bootstrap').code, 'SERVER_BUSY');
+  assert.equal(h.call('bootstrap').records[0].id, 'concurrent');
+});
+
+test('readers wait for committed state without acquiring a lock and a failed write clears its marker', () => {
+  const h = createHarness();
+  h.props.set('PISCINA_WRITE_INFLIGHT', String(Date.now() + 60000));
+  const lock = h.context.LockService.getScriptLock();
+  lock.waitLock();
+  try { assert.equal(h.call('bootstrap').code, 'SERVER_BUSY'); }
+  finally { lock.releaseLock(); }
+  h.props.set('PISCINA_WRITE_INFLIGHT', '0');
+  const revision = h.call('bootstrap').revision;
+  assert.equal(h.call('createRecord', { record: {} }).ok, false);
+  assert.equal(h.props.get('PISCINA_WRITE_INFLIGHT'), '0');
+  assert.notEqual(h.call('bootstrap').revision, revision);
+});
+
+test('a terminated write cannot leave devices reporting unchanged forever or blocked until a lease expires', () => {
+  const h = createHarness(); const first = h.call('bootstrap');
+  h.props.set('PISCINA_WRITE_INFLIGHT', String(Date.now() + 360000));
+  h.put('Records', h.record('committed-before-termination'));
+  const result = h.call('sync', { revision: first.revision });
+  assert.equal(result.ok, true);
+  assert.notEqual(result.revision, first.revision);
+  assert.equal(result.records[0].id, 'committed-before-termination');
+  assert.equal(h.props.get('PISCINA_WRITE_INFLIGHT'), '0');
+});
+
 test('only the pinned Walter account may edit or delete, even if another user is an admin', () => {
   const h = createHarness();
   h.put('Records', h.record('one'));

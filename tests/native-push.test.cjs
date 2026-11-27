@@ -10,10 +10,11 @@ function clientSubscription(suffix = 'test') {
   return { client, auth, subscription: { endpoint: `https://fcm.googleapis.com/fcm/send/${suffix}`, keys: { p256dh: client.getPublicKey().toString('base64url'), auth: auth.toString('base64url') } } };
 }
 
-test('login initializes private keys and exactly one automatic background trigger without external configuration', () => {
+test('push configuration initializes private keys and exactly one background trigger without blocking bootstrap', () => {
   const h = createHarness();
   assert.equal(h.triggers.length, 0);
   h.call('bootstrap');
+  assert.equal(h.triggers.length, 0);
   const config = h.call('getPushConfig');
   assert.equal(config.transport, 'native'); assert.equal(config.backgroundReady, true); assert.equal(config.relayReady, true);
   assert.equal(h.triggers.length, 1); assert.ok(config.publicKey);
@@ -26,11 +27,17 @@ test('login initializes private keys and exactly one automatic background trigge
 
 test('missing Google trigger permissions do not break the app or falsely report background readiness', () => {
   const h = createHarness();
-  h.context.ScriptApp.newTrigger = () => { throw new Error('ScriptApp permission required'); };
+  let attempts = 0;
+  h.context.ScriptApp.newTrigger = () => { attempts++; throw new Error('ScriptApp permission required'); };
   assert.equal(h.call('bootstrap').ok, true);
   const config = h.call('getPushConfig');
   assert.equal(config.backgroundReady, false); assert.ok(config.publicKey); assert.match(config.setupError, /autorizar/);
   assert.equal(h.props.has('PISCINA_PUSH_TRIGGER_ID'), false);
+  h.call('getPushConfig'); h.call('bootstrap'); h.call('getPushConfig');
+  assert.equal(attempts, 1);
+  h.context.ScriptApp.getProjectTriggers = () => [{ getHandlerFunction: () => 'checkExpiredAndPush', getUniqueId: () => 'authorized-trigger' }];
+  assert.equal(h.context.activarNotificaciones().backgroundReady, true);
+  assert.equal(h.call('getPushConfig').backgroundReady, true);
 });
 
 test('standalone Apps Script bundle creates RFC 8291 messages decryptable by an independent implementation and valid VAPID JWTs', () => {
@@ -55,7 +62,7 @@ test('standalone Apps Script bundle creates RFC 8291 messages decryptable by an 
 });
 
 test('the scheduled server function sends encrypted notifications with no open clients and retires expired devices', () => {
-  const h = createHarness(); h.call('bootstrap');
+  const h = createHarness(); h.call('getPushConfig');
   const a = clientSubscription('one'); const b = clientSubscription('expired');
   h.call('savePushSubscription', { subscription: a.subscription }); h.call('savePushSubscription', { subscription: b.subscription });
   h.put('Records', { ...h.record('closed-app'), startTime: Date.now() - 900000, endTime: Date.now() - 1000 });
@@ -70,7 +77,7 @@ test('the scheduled server function sends encrypted notifications with no open c
 });
 
 test('native push failures are retryable and arbitrary endpoints are never fetched', () => {
-  const h = createHarness(); h.call('bootstrap'); const { subscription } = clientSubscription();
+  const h = createHarness(); h.call('getPushConfig'); const { subscription } = clientSubscription();
   h.call('savePushSubscription', { subscription });
   h.put('Records', { ...h.record('retry'), startTime: Date.now() - 900000, endTime: Date.now() - 1000 });
   h.context.UrlFetchApp.fetchAll = () => [{ getResponseCode: () => 503 }];
