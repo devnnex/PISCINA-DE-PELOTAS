@@ -86,9 +86,44 @@ function isRemoteMode() {
     return API_URL.trim().length > 0;
 }
 
+let loaderMessageTimer;
 function setLoading(isLoading) {
     const loader = document.getElementById('global-loader');
+    clearTimeout(loaderMessageTimer);
     if (loader) loader.style.display = isLoading ? 'grid' : 'none';
+    document.getElementById('login-view').inert = isLoading;
+    if (isLoading) {
+        document.getElementById('loader-message').textContent = 'Un momento, la diversión ya viene.';
+        loaderMessageTimer = setTimeout(() => {
+            document.getElementById('loader-message').textContent = navigator.onLine
+                ? 'Seguimos preparando tu acceso. Gracias por esperar.'
+                : 'Conecta tu dispositivo a Wi-Fi o datos para continuar.';
+        }, 7000);
+    }
+}
+
+function isConnectionInterruption(error) {
+    return !!(error.connection || error.busy);
+}
+
+function connectionMessage() {
+    return navigator.onLine
+        ? 'La conexión está tomando una pausa. Puedes volver a intentar en un momento.'
+        : 'Conecta tu dispositivo a Wi-Fi o datos y vuelve a intentar.';
+}
+
+function showLoginNotice(error) {
+    // Health checks can finish after a successful login or a more recent attempt.
+    if (appState.currentUser) return;
+    loginError.textContent = error.code === 'AUTH_REQUIRED'
+        ? 'Ingresa de nuevo para continuar.'
+        : /credenciales invalidas/i.test(error.message)
+            ? 'Revisa tu correo y contraseña para continuar.' : error.message;
+}
+
+function showRequestNotice(error, title, suffix = '') {
+    return showAlert(`${error.message}${suffix}`, isConnectionInterruption(error) ? 'Conexión en pausa' : title,
+        isConnectionInterruption(error) ? 'info' : 'warning');
 }
 
 async function apiRequest(action, data = {}) {
@@ -101,6 +136,11 @@ async function apiRequest(action, data = {}) {
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
             try {
+                if (!navigator.onLine) {
+                    const error = new Error(connectionMessage());
+                    error.connection = true;
+                    throw error;
+                }
                 const response = await fetch(API_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -108,11 +148,19 @@ async function apiRequest(action, data = {}) {
                     signal: controller.signal
                 });
                 if (!response.ok) {
-                    const error = new Error('No se pudo conectar con el servidor. Intenta de nuevo.');
-                    error.transient = response.status >= 500 || response.status === 429;
+                    const error = new Error('El acceso está en pausa. Vuelve a intentar en un momento.');
+                    error.transient = response.status >= 500 || response.status === 429 || response.status === 408;
+                    error.connection = error.transient;
                     throw error;
                 }
-                const result = await response.json();
+                let result;
+                try { result = await response.json(); }
+                catch (error) { error.transient = true; throw error; }
+                if (!result || typeof result.ok !== 'boolean') {
+                    const error = new Error(connectionMessage());
+                    error.transient = true;
+                    throw error;
+                }
                 if (!result.ok) {
                     const error = new Error(result.error || 'Error en el API');
                     error.code = result.code;
@@ -125,12 +173,21 @@ async function apiRequest(action, data = {}) {
             } catch (error) {
                 const idempotent = READ_ACTIONS.has(action) || action === 'createRecord' && !!data.record?.id;
                 const transient = error.name === 'AbortError' || error instanceof TypeError || error.transient;
-                if (attempt < 3 && navigator.onLine && (error.busy || idempotent && transient)) {
+                // A normal login can recover once; never replay setup or other writes after a lost response.
+                const retryLogin = action === 'login' && !appState.needsSetup && attempt < 1 && transient;
+                if (attempt < 3 && navigator.onLine && (error.busy || idempotent && transient || retryLogin)) {
                     clearTimeout(timeout);
                     await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt + Math.random() * 400));
                     continue;
                 }
-                if (error.name === 'AbortError') throw new Error('El servidor está tardando. Revisa la conexión y vuelve a intentar.');
+                if (transient || error.connection || error.busy) {
+                    // DOMException.message from an aborted fetch is read-only.
+                    const notice = new Error(connectionMessage(), { cause: error });
+                    notice.connection = true;
+                    notice.code = error.code;
+                    notice.busy = error.busy;
+                    throw notice;
+                }
                 throw error;
             } finally { clearTimeout(timeout); }
         }
@@ -526,7 +583,7 @@ async function requestSectionAccess(section) {
         sessionStorage.setItem(sectionUnlockKey(section.id), String(section.updatedAt));
         return true;
     } catch (error) {
-        showAlert(error.message, 'No se pudo validar', 'danger');
+        showRequestNotice(error, 'Revisa el acceso');
         return false;
     }
 }
@@ -966,13 +1023,13 @@ function renderLoginMode() {
     if (appState.needsSetup) {
         loginTitle.textContent = 'Crear usuario jefe';
         loginSubtitle.textContent = 'Este será el administrador principal para crear usuarios y dar accesos.';
-        loginSubmit.textContent = 'Crear jefe y entrar';
+        if (!loginSubmit.disabled) loginSubmit.textContent = 'Crear jefe y entrar';
         document.getElementById('login-email').placeholder = 'correo del jefe';
         document.getElementById('login-password').placeholder = 'crear contraseña';
     } else {
         loginTitle.textContent = getAppName().toUpperCase();
         loginSubtitle.textContent = 'Ingresa para gestionar tiempos, registros e ingresos.';
-        loginSubmit.textContent = 'Entrar';
+        if (!loginSubmit.disabled) loginSubmit.textContent = 'Entrar';
         document.getElementById('login-email').placeholder = 'correo@empresa.com';
         document.getElementById('login-password').placeholder = 'Tu contraseña';
     }
@@ -1007,11 +1064,13 @@ async function bootstrapApp() {
     if (!appState.token) {
         setAuthenticated(false);
         renderLoginMode();
+        const epoch = mutationEpoch;
         try {
             const result = await apiRequest('health');
+            if (epoch !== mutationEpoch || appState.token || loginSubmit.disabled) return;
             applyRemoteState(result);
         } catch (err) {
-            loginError.textContent = err.message;
+            if (epoch === mutationEpoch && !loginSubmit.disabled) showLoginNotice(err);
         }
         return;
     }
@@ -1031,7 +1090,7 @@ async function bootstrapApp() {
         restorePushSubscription();
     } catch (err) {
         if (err.code === 'AUTH_REQUIRED') clearAuthenticatedState();
-        if (loginError) loginError.textContent = err.message;
+        showLoginNotice(err);
         updateSyncStatus();
     } finally {
         setLoading(false);
@@ -1041,9 +1100,11 @@ async function bootstrapApp() {
 function setupAuth() {
     loginForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (loginSubmit.disabled) return;
         loginError.textContent = '';
         loginSubmit.disabled = true;
-        loginSubmit.textContent = appState.needsSetup ? 'Creando...' : 'Entrando...';
+        loginForm.setAttribute('aria-busy', 'true');
+        setLoading(true);
         try {
             const result = await apiRequest('login', {
                 email: document.getElementById('login-email').value,
@@ -1055,15 +1116,25 @@ function setupAuth() {
             applyRemoteState(result);
             setAuthenticated(true);
             loginForm.reset();
+            setLoading(false);
             await ensureUnlockedActiveSection();
             renderActiveKids();
             updateAdminDashboard('today');
             queueBackgroundBootstrap();
         } catch (err) {
-            loginError.textContent = err.message;
+            showLoginNotice(err);
         } finally {
+            setLoading(false);
+            loginForm.setAttribute('aria-busy', 'false');
             loginSubmit.disabled = false;
             renderLoginMode();
+        }
+    });
+
+    window.addEventListener('online', () => {
+        if (!appState.currentUser && !loginSubmit.disabled) {
+            loginError.textContent = '';
+            bootstrapApp();
         }
     });
 
@@ -1255,7 +1326,7 @@ function setupPasswordChangeModal() {
             closePasswordModal();
             showAlert('Clave actualizada correctamente.', 'Clave guardada', 'success');
         } catch (err) {
-            showAlert(err.message, 'No se pudo cambiar', 'danger');
+            showRequestNotice(err, 'Cambio pendiente');
         } finally {
             submitButton.disabled = false;
         }
@@ -1401,7 +1472,7 @@ function setupSystemAdmin() {
                 appState.settings = previous;
                 applyBranding();
                 setAppNameEditing(false);
-                showAlert(err.message, 'No se pudo guardar', 'danger');
+                showRequestNotice(err, 'Cambio pendiente');
             }
         });
     }
@@ -1504,7 +1575,7 @@ async function saveService(service) {
         renderServiceOptions();
         renderServices();
         saveAppCache();
-        showAlert(err.message, 'No se pudo guardar', 'danger');
+        showRequestNotice(err, 'Cambio pendiente');
         return false;
     }
 }
@@ -1534,7 +1605,7 @@ async function saveSection(section) {
         renderSectionSwitcher();
         renderSections();
         saveAppCache();
-        showAlert(err.message, 'No se pudo guardar', 'danger');
+        showRequestNotice(err, 'Cambio pendiente');
         return false;
     }
 }
@@ -1575,7 +1646,7 @@ window.deleteService = async function(id) {
         appState.services = previous;
         renderServiceOptions();
         renderServices();
-        showAlert(err.message, 'No se pudo eliminar', 'danger');
+        showRequestNotice(err, 'Acción pendiente');
     }
 };
 
@@ -1631,7 +1702,7 @@ window.deleteSection = async function(id) {
         renderSections();
         renderActiveKids();
         updateAdminDashboard(getCurrentHistoryFilterType());
-        showAlert(err.message, 'No se pudo eliminar', 'danger');
+        showRequestNotice(err, 'Acción pendiente');
     }
 };
 
@@ -1654,7 +1725,7 @@ window.toggleUserAccess = async function(id, active) {
         appState.users = previous;
         renderUsers();
         saveAppCache();
-        showAlert(err.message, 'No se pudo actualizar', 'danger');
+        showRequestNotice(err, 'Cambio pendiente');
     }
 };
 
@@ -1682,7 +1753,7 @@ window.deleteUser = async function(id) {
         appState.users = previous;
         renderUsers();
         saveAppCache();
-        showAlert(err.message, 'No se pudo eliminar', 'danger');
+        showRequestNotice(err, 'Acción pendiente');
     }
 };
 
@@ -1720,7 +1791,7 @@ window.recoverUserPassword = async function(id) {
     } catch (err) {
         delete appState.recoveredPasswords[id];
         renderUsers();
-        showAlert(err.message, 'No se pudo recuperar', 'danger');
+        showRequestNotice(err, 'Acción pendiente');
     }
 };
 
@@ -1954,7 +2025,7 @@ function setupForms() {
             renderActiveKids();
             updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
         } catch (err) {
-            showAlert(`${err.message} Los datos del ingreso se conservaron para reintentar.`, 'Ingreso pendiente de confirmar', 'warning');
+            showRequestNotice(err, 'Ingreso pendiente de confirmar', ' Los datos del ingreso se conservaron para reintentar.');
         } finally {
             delete addKidForm.dataset.submitting;
             controls.forEach(control => { control.disabled = false; });
@@ -2029,7 +2100,7 @@ function setupForms() {
                 saveState();
                 renderActiveKids();
                 updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
-                showAlert(err.message, 'No se pudo editar', 'danger');
+                showRequestNotice(err, 'Cambio pendiente');
             } finally {
                 submitBtn.disabled = false;
             }
@@ -2625,7 +2696,7 @@ window.deleteHistoryRecord = async function(id) {
         persistFinishQueue();
         renderActiveKids();
         updateAdminDashboard(document.querySelector('.filter-btn.active').getAttribute('data-filter'));
-        showAlert(err.message, 'No se pudo eliminar', 'danger');
+        showRequestNotice(err, 'Acción pendiente');
     }
 };
 
@@ -3265,7 +3336,7 @@ async function deleteSelectedHistory() {
         }
         showToast(`${deleted.size} registros eliminados`);
     } catch (error) {
-        showAlert(`${error.message}${deleted.size ? ` Ya se eliminaron ${deleted.size} registros; los restantes siguen seleccionados.` : ''}`, 'No se completó el borrado', 'danger');
+        showRequestNotice(error, 'Borrado pendiente', deleted.size ? ` Ya se eliminaron ${deleted.size} registros; los restantes siguen seleccionados.` : '');
     } finally {
         appState.deletingRecords = false;
         renderHistoryBulkControls(getFilteredHistoryRecords());

@@ -22,11 +22,14 @@
     <link rel="stylesheet" href="style.css?v=__PISCINA_APP_VERSION__">
 </head>
 <body>
-    <div id="global-loader" class="global-loader" style="display: none;">
-        <div class="triangle-loader">
-            <span></span>
-            <span></span>
-            <span></span>
+    <div id="global-loader" class="global-loader" style="display: none;" role="status" aria-live="polite" aria-atomic="true">
+        <div class="access-loader">
+            <div class="loader-playground" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <strong id="loader-title">Preparando tu espacio</strong>
+            <p id="loader-message">Un momento, la diversión ya viene.</p>
+            <div class="loader-track" aria-hidden="true"><span></span></div>
         </div>
     </div>
 
@@ -44,7 +47,7 @@
                 <input type="password" id="login-password" required placeholder="Tu contraseña">
             </div>
             <button type="submit" class="btn btn-primary" id="login-submit">Entrar</button>
-            <small id="login-error" class="login-error"></small>
+            <small id="login-error" class="login-error" role="status" aria-live="polite"></small>
         </form>
     </main>
 

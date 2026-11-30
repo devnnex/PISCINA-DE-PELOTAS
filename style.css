@@ -626,29 +626,23 @@ body.theme-dark .global-loader {
     background: rgba(7, 17, 31, 0.74);
 }
 
-.triangle-loader {
-    position: relative;
-    width: 74px;
-    height: 64px;
-}
-
-.triangle-loader span {
-    position: absolute;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    background: var(--blue-dark);
-    box-shadow: 0 0 20px rgba(56, 189, 248, 0.42);
-    animation: dotJump 0.85s ease-in-out infinite;
-}
-
-.triangle-loader span:nth-child(1) { left: 29px; top: 0; animation-delay: 0s; }
-.triangle-loader span:nth-child(2) { left: 0; bottom: 0; animation-delay: 0.14s; }
-.triangle-loader span:nth-child(3) { right: 0; bottom: 0; animation-delay: 0.28s; }
-
-@keyframes dotJump {
-    0%, 100% { transform: translateY(0) scale(1); opacity: 0.72; }
-    50% { transform: translateY(-12px) scale(1.12); opacity: 1; }
+.access-loader { width: min(320px, calc(100vw - 44px)); text-align: center; color: var(--text-main); }
+.access-loader strong { display: block; font-size: 21px; }
+.access-loader p { min-height: 44px; margin: 10px 0 20px; font-size: 14px; line-height: 1.55; }
+.loader-playground { display: flex; align-items: flex-end; justify-content: center; gap: 10px; height: 100px; margin-bottom: 24px; border-bottom: 2px solid rgba(142, 142, 147, .2); border-radius: 50%; }
+.loader-playground span { width: 26px; height: 26px; border-radius: 50%; background: radial-gradient(circle at 30% 25%, #a8dfff, #2584ca); box-shadow: inset -3px -4px 6px rgba(0, 0, 0, .12), 0 8px 12px rgba(0, 31, 63, .12); animation: poolBounce 1.4s ease-in-out infinite; }
+.loader-playground span:nth-child(2) { background: radial-gradient(circle at 30% 25%, #ffe6a1, #e9ae36); animation-delay: -.28s; }
+.loader-playground span:nth-child(3) { background: radial-gradient(circle at 30% 25%, #ffa59e, #f05d52); animation-delay: -.56s; }
+.loader-playground span:nth-child(4) { background: radial-gradient(circle at 30% 25%, #baf3d0, #38ab72); animation-delay: -.84s; }
+.loader-playground span:nth-child(5) { background: radial-gradient(circle at 30% 25%, #d8c7ff, #8f72d9); animation-delay: -1.12s; }
+.loader-track { width: 120px; height: 4px; margin: auto; overflow: hidden; border-radius: 8px; background: rgba(142, 142, 147, .18); }
+.loader-track span { display: block; width: 45%; height: 100%; border-radius: inherit; background: var(--premium-gold); animation: poolProgress 1.8s ease-in-out infinite; }
+@keyframes poolBounce { 0%, 100% { transform: translateY(0) scale(1.06, .94); } 50% { transform: translateY(-52px) scale(.96, 1.04); } }
+@keyframes poolProgress { 0% { transform: translateX(-110%); } 100% { transform: translateX(330%); } }
+@media (prefers-reduced-motion: reduce) {
+    .loader-playground span, .loader-track span { animation: none; }
+    .loader-playground span:nth-child(even) { transform: translateY(-15px); }
+    .loader-track span { width: 100%; opacity: .65; }
 }
 
 .login-view {
@@ -707,7 +701,7 @@ body.theme-dark .login-card {
     display: block;
     min-height: 18px;
     margin-top: 12px;
-    color: var(--red);
+    color: var(--text-main);
     text-align: center;
     font-weight: 700;
 }

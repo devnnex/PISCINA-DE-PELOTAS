@@ -4,6 +4,7 @@ Aplicación estática publicada en GitHub Pages, con un backend de Google Apps S
 
 ## Comportamiento de esta versión
 
+- El acceso muestra pelotas animadas mientras espera la respuesta real, sin añadir demoras. Respeta la preferencia de movimiento reducido. Un corte temporal puede recuperar el ingreso una vez; si persiste, conserva el correo y la contraseña para reintentar. Los avisos de conexión son neutrales y solo indican Wi-Fi o datos cuando el navegador confirma que está desconectado. Las validaciones de acceso siguen visibles y los cambios sin confirmar conservan sus protecciones existentes.
 - Los operadores activos pueden registrar ingresos y finalizar tiempos. Las consultas de sincronización y carga inicial no toman el bloqueo de las escrituras. Una lectura que coincide con un cambio se reintenta para evitar mostrar una mezcla de versiones.
 - Las escrituras ocupadas responden `SERVER_BUSY`; la web reintenta con pausas variables. También reconoce el error de bloqueo de implementaciones anteriores. Los nuevos ingresos usan un UUID que se conserva en los reintentos para evitar duplicados si se pierde una respuesta.
 - El formulario de ingreso se limpia después de la confirmación del servidor. Si falla, conserva sus campos y su identificador; el borrador se guarda por usuario en la pestaña y se restaura al recargar. Los ingresos aún no confirmados no aparecen como guardados.

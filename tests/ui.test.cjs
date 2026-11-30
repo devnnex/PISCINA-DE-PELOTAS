@@ -26,7 +26,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await new Promise(resolve => server?.close(resolve)); });
 
-async function device(h, { operator = false, mobile = false, notifications = false } = {}) {
+async function loginScreen(h, { mobile = false, notifications = false } = {}) {
   const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, serviceWorkers: 'block', reducedMotion: 'reduce' });
   if (notifications) {
     const client = crypto.createECDH('prime256v1'); client.generateKeys();
@@ -60,6 +60,12 @@ async function device(h, { operator = false, mobile = false, notifications = fal
   const page = await context.newPage(); const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(origin);
+  return { page, context, errors };
+}
+
+async function device(h, options = {}) {
+  const { page, context, errors } = await loginScreen(h, options);
+  const { operator = false } = options;
   await page.locator('#login-email').fill(operator ? 'operator@example.com' : 'walter@example.com');
   await page.locator('#login-password').fill('password123');
   await page.locator('#login-submit').click();
@@ -75,6 +81,149 @@ function fixture(count = 125) {
   for (let i = 0; i < count; i++) h.put('Records', h.record(`r${i}`));
   return h;
 }
+
+async function submitLogin(page, password = 'password123') {
+  await page.locator('#login-email').fill('operator@example.com');
+  await page.locator('#login-password').fill(password);
+  await page.locator('#login-submit').click();
+}
+
+test('slow login shows animated balls, blocks duplicate submissions and ignores an older health response', async () => {
+  const h = fixture(1);
+  let releaseLogin, releaseHealth, attempts = 0;
+  const loginGate = new Promise(resolve => { releaseLogin = resolve; });
+  const healthGate = new Promise(resolve => { releaseHealth = resolve; });
+  h.beforeRequest = async payload => {
+    if (payload.action === 'health') { await healthGate; return { ok: true, needsSetup: true }; }
+    if (payload.action === 'login') { attempts++; await loginGate; }
+  };
+  const { page, context, errors } = await loginScreen(h);
+  try {
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await submitLogin(page);
+    await page.locator('#global-loader').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#login-submit').isDisabled(), true);
+    assert.equal(await page.locator('#login-form').getAttribute('aria-busy'), 'true');
+    assert.equal(await page.locator('.loader-playground span').count(), 5);
+    assert.equal(await page.locator('.loader-playground span').first().evaluate(el => getComputedStyle(el).animationName), 'poolBounce');
+    await page.locator('#login-form').evaluate(form => form.dispatchEvent(new Event('submit', { cancelable: true })));
+    await page.screenshot({ path: path.join(root, 'test-results', 'login-loader-desktop.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: path.join(root, 'test-results', 'login-loader-mobile.png') });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await page.locator('.loader-playground span').first().evaluate(el => getComputedStyle(el).animationName), 'none');
+    releaseLogin();
+    await page.locator('#global-loader').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.body.classList.contains('is-authenticated'));
+    releaseHealth();
+    await page.waitForFunction(() => pendingMutations === 0);
+    assert.equal(attempts, 1);
+    assert.equal(await page.evaluate(() => appState.needsSetup), false);
+    assert.equal(await page.locator('#login-error').textContent(), '');
+    assert.deepEqual(errors, []);
+  } finally { releaseLogin(); releaseHealth(); await context.close(); }
+});
+
+test('a lost login response recovers once and opens the app without a connection warning', async () => {
+  const h = fixture(1); let attempts = 0;
+  h.beforeResponse = payload => payload.action === 'login' && ++attempts === 1 ? 'abort' : null;
+  const { page, context, errors } = await loginScreen(h);
+  try {
+    await submitLogin(page);
+    await page.waitForFunction(() => document.body.classList.contains('is-authenticated'));
+    await page.locator('#global-loader').waitFor({ state: 'hidden' });
+    assert.equal(attempts, 2);
+    assert.equal(await page.locator('#login-error').textContent(), '');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('repeated network failures stop with a neutral notice and retain credentials for a successful retry', async () => {
+  const h = fixture(1); let attempts = 0;
+  h.beforeResponse = payload => { if (payload.action === 'login') { attempts++; return 'abort'; } };
+  const { page, context, errors } = await loginScreen(h);
+  try {
+    await submitLogin(page);
+    await page.waitForFunction(() => document.getElementById('login-error').textContent.includes('La conexión'));
+    assert.equal(attempts, 2);
+    assert.equal(await page.locator('#login-password').inputValue(), 'password123');
+    assert.equal(await page.locator('#login-submit').isEnabled(), true);
+    assert.equal(await page.locator('#login-form').getAttribute('aria-busy'), 'false');
+    assert.equal(await page.locator('#global-loader').isVisible(), false);
+    assert.equal(await page.evaluate(() => pendingMutations), 0);
+    h.beforeResponse = null;
+    await page.locator('#login-submit').click();
+    await page.waitForFunction(() => document.body.classList.contains('is-authenticated'));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('offline login gives device guidance and invalid credentials stay actionable without automatic retries', async () => {
+  const h = fixture(1); let attempts = 0;
+  h.beforeRequest = payload => { if (payload.action === 'login') attempts++; };
+  const { page, context, errors } = await loginScreen(h);
+  try {
+    await context.setOffline(true);
+    await submitLogin(page);
+    await page.waitForFunction(() => document.getElementById('login-error').textContent.includes('Wi-Fi o datos'));
+    assert.equal(attempts, 0);
+    await context.setOffline(false);
+    await submitLogin(page, 'incorrecta');
+    await page.waitForFunction(() => document.getElementById('login-error').textContent.includes('correo y contraseña'));
+    assert.equal(attempts, 1);
+    assert.equal(await page.locator('#global-loader').isVisible(), false);
+    await submitLogin(page);
+    await page.waitForFunction(() => document.body.classList.contains('is-authenticated'));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('login timeouts release the loader after one recovery attempt and keep technical errors out of the notice', async () => {
+  const h = fixture(1);
+  const { page, context, errors } = await loginScreen(h);
+  try {
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      const originalSetTimeout = window.setTimeout;
+      window.setTimeout = (callback, delay, ...args) => originalSetTimeout(callback, delay === 18000 ? 25 : delay === 7000 ? 5 : delay, ...args);
+      window.loginAttempts = 0;
+      window.fetch = (url, options) => {
+        if (options?.body && JSON.parse(options.body).action === 'login') {
+          window.loginAttempts++;
+          return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('Timed out', 'AbortError')), { once: true }));
+        }
+        return originalFetch(url, options);
+      };
+    });
+    await submitLogin(page);
+    await page.waitForFunction(() => document.getElementById('login-error').textContent.includes('La conexión'));
+    assert.equal(await page.evaluate(() => window.loginAttempts), 2);
+    assert.match(await page.locator('#loader-message').textContent(), /Seguimos preparando/);
+    assert.equal(await page.locator('#global-loader').isVisible(), false);
+    assert.equal(await page.locator('#login-submit').isEnabled(), true);
+    assert.equal(await page.locator('#login-password').inputValue(), 'password123');
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('an interrupted settings write is not replayed and uses a neutral operation notice', async () => {
+  const h = fixture(1); const { page, context, errors } = await device(h);
+  let attempts = 0;
+  h.beforeResponse = payload => { if (payload.action === 'saveSettings') { attempts++; return 'abort'; } };
+  try {
+    await page.evaluate(async () => {
+      try { await apiRequest('saveSettings', { settings: { appName: 'Cambio de prueba' } }); }
+      catch (error) { showRequestNotice(error, 'Cambio pendiente'); }
+    });
+    await page.locator('#system-modal').waitFor({ state: 'visible' });
+    assert.equal(attempts, 1);
+    assert.match(await page.locator('#system-modal').textContent(), /Conexión en pausa/);
+    assert.match(await page.locator('#system-modal').textContent(), /La conexión/);
+    assert.equal(await page.locator('#system-modal.is-danger').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test('desktop and mobile panels replace content at the same position, keep edits during sync, and avoid horizontal overflow', async () => {
   const h = fixture(); const { page, context, errors } = await device(h);
